@@ -7,7 +7,7 @@ No vLLM, SGLang, or compiled C++ wheel required.
 ## Highlights
 
 - **Shared-schema prime-and-fork + disk cache:** Prefill a large database schema once, persist its hybrid GDN + KV state to disk, and fork concurrent user questions in milliseconds.
-- **Hydragen-style shared-schema batched attention:** Reads the shared schema KV cache once from HBM across all concurrent questions on the same schema, merging shared prefix and private question suffix with exact online-softmax LSE combining.
+- **Hydragen-style shared-schema batched attention:** Reads the shared schema KV cache once from GPU memory across all concurrent questions on the same schema, merging shared prefix and private question suffix with exact online-softmax LSE combining.
 - **Fused public Triton kernels:** Fused dense BF16 GDN decode step, fused 248k LM-head GEMV + sampler, and fused zero-centered RMSNorm / residual / SwiGLU, with exact PyTorch fallbacks on CPU.
 - **On-demand VRAM & stock INT8 mode:** Automatically offloads weights to CPU RAM when idle (`--idle-unload-s`) and supports clean per-channel INT8 weight-only quantization (`--quant int8`).
 

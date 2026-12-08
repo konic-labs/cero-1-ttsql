@@ -2,7 +2,7 @@
 
 When B concurrent questions share a primed schema KV prefix `K_shared, V_shared` of shape
 `[1, H_kv, L_s, D]` and each question has a small private KV suffix `K_priv, V_priv` of shape
-`[B, H_kv, L_p, D]`, naively expanding K_shared/V_shared reads the schema KV B times from HBM.
+`[B, H_kv, L_p, D]`, naively expanding K_shared/V_shared reads the schema KV B times from GPU memory.
 
 Instead, we decompose attention EXACTLY via online-softmax log-sum-exp (LSE) combining:
   1. Shared prefix pass: reshape Q [B, H_q, Q_len, D] -> [H_kv, M, D] where M = B * G_q * Q_len.
