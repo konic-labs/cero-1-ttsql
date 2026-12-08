@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cero-1-ttsql"
+version = "0.1.0"
+description = "Lean standalone PyTorch/Triton inference runtime and CLI for Konic Cero-1 text-to-SQL (Qwen3.5-4B hybrid architecture)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4.0",
+    "safetensors>=0.4.3",
+    "tokenizers>=0.20.0",
+]
+
+[project.optional-dependencies]
+sql = ["sqlglot>=25.0.0"]
+dev = ["pytest>=8.0.0", "transformers>=5.0.0", "sqlglot>=25.0.0"]
+
+[project.scripts]
+cero1 = "cero1.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
