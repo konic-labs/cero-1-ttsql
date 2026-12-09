@@ -227,3 +227,40 @@ def test_parse_output_and_http_server(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         engine.close()
+
+
+def test_splitk_lse_merge_exact_parity() -> None:
+    from cero1.kernels.shared_prefix_attn import choose_num_splits, merge_split_lse
+
+    assert choose_num_splits(m_size=16, h_kv=4, l_s=4096, block_m=16) >= 8
+    assert choose_num_splits(m_size=16, h_kv=4, l_s=128, block_m=16) == 1
+
+    torch.manual_seed(99)
+    H_kv, M, L_s, D = 4, 24, 300, 64
+    q = torch.randn(H_kv, M, D)
+    k = torch.randn(H_kv, L_s, D)
+    v = torch.randn(H_kv, L_s, D)
+    scale = D ** -0.5
+
+    # Full exact reference
+    scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+    lse_ref = torch.logsumexp(scores, dim=-1)
+    o_ref = torch.matmul(torch.exp(scores - lse_ref.unsqueeze(-1)), v)
+
+    # Split into 4 uneven splits + 1 empty split (-inf LSE)
+    splits = [(0, 96), (96, 192), (192, 288), (288, 300), (300, 300)]
+    o_parts, lse_parts = [], []
+    for s0, s1 in splits:
+        if s0 >= s1:
+            o_parts.append(torch.zeros(H_kv, M, D))
+            lse_parts.append(torch.full((H_kv, M), float("-inf")))
+        else:
+            sc = torch.matmul(q, k[:, s0:s1, :].transpose(-2, -1)) * scale
+            ls = torch.logsumexp(sc, dim=-1)
+            op = torch.matmul(torch.exp(sc - ls.unsqueeze(-1)), v[:, s0:s1, :])
+            o_parts.append(op)
+            lse_parts.append(ls)
+
+    o_got, lse_got = merge_split_lse(torch.stack(o_parts, dim=1), torch.stack(lse_parts, dim=1))
+    assert (o_got - o_ref).abs().max().item() < 1e-5
+    assert (lse_got - lse_ref).abs().max().item() < 1e-5

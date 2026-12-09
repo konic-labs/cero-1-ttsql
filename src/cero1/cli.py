@@ -34,7 +34,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_prime.add_argument("--schema", required=True, help="Path to SQL DDL file or inline schema text")
     p_prime.add_argument("--dialect", default="sqlite", choices=["sqlite", "postgresql", "spark"])
 
-    p_query = sub.add_parser("query", help="Generate SQL for one question against a schema")
+    p_query = sub.add_parser("ask", aliases=["query"], help="Generate SQL for one question against a schema")
     _add_common(p_query)
     p_query.add_argument("--schema", required=True)
     p_query.add_argument("--question", required=True)
@@ -81,7 +81,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     indent=2,
                 )
             )
-        elif args.cmd == "query":
+        elif args.cmd in ("ask", "query"):
             res = engine.query(
                 _read_schema(args.schema),
                 args.question,

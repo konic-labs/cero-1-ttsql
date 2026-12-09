@@ -6,8 +6,9 @@ When B concurrent questions share a primed schema KV prefix `K_shared, V_shared`
 
 Instead, we decompose attention EXACTLY via online-softmax log-sum-exp (LSE) combining:
   1. Shared prefix pass: reshape Q [B, H_q, Q_len, D] -> [H_kv, M, D] where M = B * G_q * Q_len.
-     A single tiled Triton flash-attention kernel streams K_shared/V_shared ONCE across M queries
-     using tensor-core `tl.dot`, returning (O_shared, LSE_shared).
+     A tiled Triton flash-attention kernel (with Split-K along L_s when M is small and L_s is long
+     so all GPU SMs stay busy) streams K_shared/V_shared ONCE across M queries using tensor-core
+     `tl.dot`, returning exact (O_shared, LSE_shared).
   2. Private suffix pass: causal attention over tiny K_priv/V_priv -> (O_priv, LSE_priv).
   3. Exact LSE merge: combines (O_shared, LSE_shared) and (O_priv, LSE_priv) with zero approximation.
 """
@@ -25,6 +26,33 @@ try:
     _HAS_TRITON = True
 except Exception:
     _HAS_TRITON = False
+
+
+def choose_num_splits(m_size: int, h_kv: int, l_s: int, block_m: int) -> int:
+    """Select Split-K partitions along L_s so small-batch long-schema decode saturates GPU SMs."""
+    base_ctas = ((m_size + block_m - 1) // block_m) * h_kv
+    if l_s < 512 or base_ctas >= 64:
+        return 1
+    max_useful_splits = max(1, (l_s + 255) // 256)
+    target_splits = max(1, (128 + base_ctas - 1) // base_ctas)
+    return min(32, max_useful_splits, target_splits)
+
+
+def merge_split_lse(
+    o_part: torch.Tensor,
+    lse_part: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact online-softmax reduction of Split-K partial outputs `[H_kv, S, M, D]` and `[H_kv, S, M]`."""
+    m = lse_part.max(dim=1).values  # [H_kv, M]
+    # Guard against all -inf rows (empty mask edge case)
+    safe_m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+    w = torch.exp(lse_part - safe_m.unsqueeze(1))
+    w = torch.where(torch.isfinite(lse_part), w, torch.zeros_like(w))
+    denom = w.sum(dim=1)  # [H_kv, M]
+    o_flat = (w.unsqueeze(-1) * o_part).sum(dim=1) / denom.clamp(min=1e-20).unsqueeze(-1)
+    lse_flat = safe_m + torch.log(denom.clamp(min=1e-20))
+    lse_flat = torch.where(torch.isfinite(m), lse_flat, m)
+    return o_flat, lse_flat
 
 
 if _HAS_TRITON:
@@ -97,12 +125,102 @@ if _HAS_TRITON:
         tl.store(o_ptrs, o, mask=mask_m[:, None])
         tl.store(LSE_ptr + pid_h * stride_lh + offs_m * stride_lm, lse, mask=mask_m)
 
+    @triton.jit
+    def _shared_prefix_flash_splitk_kernel(
+        Q_ptr,  # [H_kv, M, D]
+        K_ptr,  # [H_kv, L_s, D]
+        V_ptr,  # [H_kv, L_s, D]
+        O_part_ptr,  # [H_kv, S, M, D] (fp32)
+        LSE_part_ptr,  # [H_kv, S, M] (fp32)
+        stride_qh,
+        stride_qm,
+        stride_qd,
+        stride_kh,
+        stride_kl,
+        stride_kd,
+        stride_vh,
+        stride_vl,
+        stride_vd,
+        stride_oh,
+        stride_os,
+        stride_om,
+        stride_od,
+        stride_lh,
+        stride_ls,
+        stride_lm,
+        M,
+        L_s,
+        split_len,
+        scale,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_s = tl.program_id(2)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < M
+
+        start_s = pid_s * split_len
+        end_s = tl.minimum(start_s + split_len, L_s)
+
+        o_ptrs = (
+            O_part_ptr
+            + pid_h * stride_oh
+            + pid_s * stride_os
+            + offs_m[:, None] * stride_om
+            + offs_d[None, :] * stride_od
+        )
+        lse_ptrs = LSE_part_ptr + pid_h * stride_lh + pid_s * stride_ls + offs_m * stride_lm
+
+        if start_s >= L_s:
+            tl.store(o_ptrs, tl.zeros([BLOCK_M, D], dtype=tl.float32), mask=mask_m[:, None])
+            tl.store(lse_ptrs, tl.full([BLOCK_M], float("-inf"), dtype=tl.float32), mask=mask_m)
+            return
+
+        q_ptrs = Q_ptr + pid_h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
+        q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
+
+        m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
+
+        for start_n in range(start_s, end_s, BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < end_s
+
+            k_ptrs = K_ptr + pid_h * stride_kh + offs_n[:, None] * stride_kl + offs_d[None, :] * stride_kd
+            v_ptrs = V_ptr + pid_h * stride_vh + offs_n[:, None] * stride_vl + offs_d[None, :] * stride_vd
+            k = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)
+            v = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
+
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * scale
+            qk = tl.where(mask_n[None, :], qk, float("-inf"))
+
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            p = tl.exp(qk - m_ij[:, None])
+            alpha = tl.exp(m_i - m_ij)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
+            m_i = m_ij
+
+        o = acc / tl.maximum(l_i[:, None], 1e-20)
+        lse = m_i + tl.log(tl.maximum(l_i, 1e-20))
+
+        tl.store(o_ptrs, o, mask=mask_m[:, None])
+        tl.store(lse_ptrs, lse, mask=mask_m)
+
 
 def _shared_prefix_pass(
     q: torch.Tensor,
     k_shared: torch.Tensor,
     v_shared: torch.Tensor,
     scale: float,
+    *,
+    num_splits: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact (O_shared [B, H_q, Q_len, D] fp32, LSE_shared [B, H_q, Q_len] fp32)."""
     B, H_q, Q_len, D = q.shape
@@ -116,10 +234,8 @@ def _shared_prefix_pass(
     vs = v_shared[0].contiguous()  # [H_kv, L_s, D]
 
     if _HAS_TRITON and q.is_cuda and (D & (D - 1) == 0) and D <= 256 and L_s > 0:
-        o_flat = torch.empty((H_kv, M, D), device=q.device, dtype=torch.float32)
-        lse_flat = torch.empty((H_kv, M), device=q.device, dtype=torch.float32)
         if D >= 256:
-            # Stay within 96 KB shared memory limit on SM120 / consumer & workstation GPUs
+            # Stay within 96 KB shared memory limit on SM120 / workstation GPUs
             block_m = 32 if M >= 32 else 16
             block_n = 32
             num_stages = 2
@@ -129,36 +245,80 @@ def _shared_prefix_pass(
             block_n = 64
             num_stages = 2
             num_warps = 4
-        grid = ((M + block_m - 1) // block_m, H_kv)
-        _shared_prefix_flash_kernel[grid](
-            q_grouped,
-            ks,
-            vs,
-            o_flat,
-            lse_flat,
-            q_grouped.stride(0),
-            q_grouped.stride(1),
-            q_grouped.stride(2),
-            ks.stride(0),
-            ks.stride(1),
-            ks.stride(2),
-            vs.stride(0),
-            vs.stride(1),
-            vs.stride(2),
-            o_flat.stride(0),
-            o_flat.stride(1),
-            o_flat.stride(2),
-            lse_flat.stride(0),
-            lse_flat.stride(1),
-            M,
-            L_s,
-            scale,
-            D=D,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            num_stages=num_stages,
-            num_warps=num_warps,
-        )
+
+        splits = choose_num_splits(M, H_kv, L_s, block_m) if num_splits is None else max(1, int(num_splits))
+        grid_m = (M + block_m - 1) // block_m
+
+        if splits > 1:
+            raw_chunk = (L_s + splits - 1) // splits
+            split_len = ((raw_chunk + block_n - 1) // block_n) * block_n
+            o_part = torch.empty((H_kv, splits, M, D), device=q.device, dtype=torch.float32)
+            lse_part = torch.empty((H_kv, splits, M), device=q.device, dtype=torch.float32)
+            _shared_prefix_flash_splitk_kernel[(grid_m, H_kv, splits)](
+                q_grouped,
+                ks,
+                vs,
+                o_part,
+                lse_part,
+                q_grouped.stride(0),
+                q_grouped.stride(1),
+                q_grouped.stride(2),
+                ks.stride(0),
+                ks.stride(1),
+                ks.stride(2),
+                vs.stride(0),
+                vs.stride(1),
+                vs.stride(2),
+                o_part.stride(0),
+                o_part.stride(1),
+                o_part.stride(2),
+                o_part.stride(3),
+                lse_part.stride(0),
+                lse_part.stride(1),
+                lse_part.stride(2),
+                M,
+                L_s,
+                split_len,
+                scale,
+                D=D,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_stages=num_stages,
+                num_warps=num_warps,
+            )
+            o_flat, lse_flat = merge_split_lse(o_part, lse_part)
+        else:
+            o_flat = torch.empty((H_kv, M, D), device=q.device, dtype=torch.float32)
+            lse_flat = torch.empty((H_kv, M), device=q.device, dtype=torch.float32)
+            _shared_prefix_flash_kernel[(grid_m, H_kv)](
+                q_grouped,
+                ks,
+                vs,
+                o_flat,
+                lse_flat,
+                q_grouped.stride(0),
+                q_grouped.stride(1),
+                q_grouped.stride(2),
+                ks.stride(0),
+                ks.stride(1),
+                ks.stride(2),
+                vs.stride(0),
+                vs.stride(1),
+                vs.stride(2),
+                o_flat.stride(0),
+                o_flat.stride(1),
+                o_flat.stride(2),
+                lse_flat.stride(0),
+                lse_flat.stride(1),
+                M,
+                L_s,
+                scale,
+                D=D,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_stages=num_stages,
+                num_warps=num_warps,
+            )
     else:
         # Exact batched matmul reference (still shares K_shared/V_shared across all M queries!)
         scores = torch.matmul(q_grouped.float(), ks.float().transpose(-2, -1)) * scale  # [H_kv, M, L_s]
@@ -213,6 +373,7 @@ def shared_prefix_attention(
     scale: float | None = None,
     causal_priv: bool = True,
     priv_valid_mask: torch.Tensor | None = None,
+    num_splits: int | None = None,
 ) -> torch.Tensor:
     """Exact Hydragen shared-prefix + private-suffix batched attention.
 
@@ -236,7 +397,7 @@ def shared_prefix_attention(
         return torch.zeros_like(q)
 
     if has_shared and not has_priv:
-        o_s, _ = _shared_prefix_pass(q, k_shared, v_shared, scale)
+        o_s, _ = _shared_prefix_pass(q, k_shared, v_shared, scale, num_splits=num_splits)
         return o_s.to(in_dtype)
 
     if has_priv and not has_shared:
@@ -246,7 +407,7 @@ def shared_prefix_attention(
         return o_p.to(in_dtype)
 
     # Exact online-softmax LSE merge of shared schema prefix and private question suffix
-    o_s, lse_s = _shared_prefix_pass(q, k_shared, v_shared, scale)
+    o_s, lse_s = _shared_prefix_pass(q, k_shared, v_shared, scale, num_splits=num_splits)
     o_p, lse_p = _private_suffix_pass(
         q, k_priv, v_priv, scale, causal=causal_priv, priv_valid_mask=priv_valid_mask
     )

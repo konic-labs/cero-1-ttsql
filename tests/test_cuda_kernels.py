@@ -113,3 +113,29 @@ def test_triton_lm_head_248k_greedy_parity_cuda() -> None:
     got = fused_lm_head_sample(h, w, temperature=0.0)
     ref = F.linear(h.float(), w.float()).argmax(dim=-1)
     assert torch.equal(got, ref)
+
+
+def test_triton_hydragen_splitk_small_batch_long_schema_cuda() -> None:
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    B, H_q, H_kv, D, L_s, L_p = 4, 16, 4, 256, 4096, 24
+    G_q = H_q // H_kv
+    scale = 1.0 / math.sqrt(D)
+
+    q = torch.randn(B, H_q, 1, D, device=device, dtype=torch.bfloat16)
+    ks = torch.randn(1, H_kv, L_s, D, device=device, dtype=torch.bfloat16)
+    vs = torch.randn(1, H_kv, L_s, D, device=device, dtype=torch.bfloat16)
+    kp = torch.randn(B, H_kv, L_p, D, device=device, dtype=torch.bfloat16)
+    vp = torch.randn(B, H_kv, L_p, D, device=device, dtype=torch.bfloat16)
+
+    o_splitk = shared_prefix_attention(q, ks, vs, kp, vp, scale=scale)
+    o_single = shared_prefix_attention(q, ks, vs, kp, vp, scale=scale, num_splits=1)
+
+    # Naive full-concat reference
+    k_full = torch.cat([ks.expand(B, -1, -1, -1), kp], dim=2).repeat_interleave(G_q, dim=1).float()
+    v_full = torch.cat([vs.expand(B, -1, -1, -1), vp], dim=2).repeat_interleave(G_q, dim=1).float()
+    scores = torch.matmul(q.float(), k_full.transpose(-2, -1)) * scale
+    o_ref = torch.matmul(torch.softmax(scores, dim=-1), v_full).to(torch.bfloat16)
+
+    assert (o_splitk.float() - o_ref.float()).abs().max().item() < 2e-2
+    assert (o_splitk.float() - o_single.float()).abs().max().item() < 2e-2
