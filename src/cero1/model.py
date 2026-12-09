@@ -31,6 +31,24 @@ from cero1.kernels.int8_linear import int8_weight_only_linear
 from cero1.kernels.shared_prefix_attn import shared_prefix_attention
 
 
+
+_SLOW_PREFILL_WARNED = False
+
+
+def _warn_slow_prefill(err: Exception) -> None:
+    """The exact per-token loop gives the same tokens but is 20 to 40 times slower on long prompts. Say it once."""
+    global _SLOW_PREFILL_WARNED
+    if not _SLOW_PREFILL_WARNED:
+        _SLOW_PREFILL_WARNED = True
+        import sys
+
+        print(
+            f"cero1: fast GatedDeltaNet prefill unavailable ({type(err).__name__}: {err}); using the exact per-token loop, "
+            "which is much slower on long prompts. Install it with: pip install 'fla-core>=0.6.1'",
+            file=sys.stderr,
+            flush=True,
+        )
+
 class StockInt8Linear(nn.Module):
     """Plain per-channel symmetric INT8 weight-only linear layer (stock 8-bit mode)."""
 
@@ -192,8 +210,9 @@ class GatedDeltaNetLayer(nn.Module):
                     )
                     state.copy_(final_state.to(torch.float32))
                     used_fla = True
-                except Exception:
+                except Exception as e:
                     used_fla = False
+                    _warn_slow_prefill(e)
             if not used_fla:
                 outs = []
                 for t in range(S):
