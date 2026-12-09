@@ -330,3 +330,55 @@ def test_model_fingerprint_invalidates_on_weight_change(tmp_path: Path) -> None:
     sf.write_bytes(b"12345678")
     fp2 = compute_model_fingerprint(tmp_path)
     assert fp1 != fp2
+
+
+def test_openai_chat_completions_endpoint_and_prefix_split(tmp_path: Path) -> None:
+    from cero1.engine import format_chat_messages, split_cacheable_chat_prefix
+
+    msgs = [
+        {"role": "system", "content": "You turn questions into SQL."},
+        {"role": "user", "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t(a INT);\n\nComments: on\nQuestion: Count rows."},
+    ]
+    full = format_chat_messages(msgs, enable_thinking=False)
+    pfx, sfx = split_cacheable_chat_prefix(full)
+    assert pfx + sfx == full
+    assert pfx.endswith("CREATE TABLE t(a INT);\n\n")
+    assert sfx.startswith("Comments: on\nQuestion: Count rows.")
+
+    _, cero_model = _make_paired_models(seed=9)
+    engine = CeroEngine(cero_model, _SimpleTokenizer(), device="cpu", dtype=torch.float32, cache_dir=tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+            models = json.loads(r.read())
+            assert models["object"] == "list" and len(models["data"]) == 1
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "cero1", "messages": msgs, "max_tokens": 4, "temperature": 0.0, "n": 2}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = json.loads(r.read())
+            assert body["object"] == "chat.completion"
+            assert len(body["choices"]) == 2
+            assert body["usage"]["prompt_tokens"] > 0
+            assert body["cero1_meta"]["cache_hit"] is False
+
+        # Second question on identical schema must hit the primed cache!
+        msgs2 = [msgs[0], {"role": "user", "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t(a INT);\n\nComments: on\nQuestion: Sum a."}]
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "cero1", "messages": msgs2, "max_tokens": 4, "temperature": 0.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req2, timeout=10) as r:
+            body2 = json.loads(r.read())
+            assert body2["cero1_meta"]["cache_hit"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        engine.close()

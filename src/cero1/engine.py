@@ -67,6 +67,28 @@ def format_question_suffix(question: str, *, comments: bool = True, evidence: st
     return f"{body}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
+
+def format_chat_messages(messages: Sequence[dict[str, Any]], *, enable_thinking: bool = False) -> str:
+    """Format OpenAI-style chat messages using Qwen3.5 chat template tokens."""
+    chunks: list[str] = []
+    for m in messages:
+        role = str(m.get("role", "user"))
+        content = str(m.get("content", ""))
+        chunks.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    chunks.append("<|im_start|>assistant\n" if enable_thinking else "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    return "".join(chunks)
+
+
+def split_cacheable_chat_prefix(full_prompt: str) -> tuple[str, str]:
+    """Split a formatted Cero-1 prompt into shared schema prefix and question suffix."""
+    for marker in ("\n\nComments:", "\nComments:", "\nQuestion:"):
+        idx = full_prompt.rfind(marker)
+        if idx > 0:
+            cut = idx + (2 if marker.startswith("\n\n") else 1)
+            return full_prompt[:cut], full_prompt[cut:]
+    return "", full_prompt
+
+
 class CeroEngine:
     """Standalone Cero-1 runtime with single-schema prime-and-fork, disk cache, and on-demand VRAM."""
 
@@ -418,3 +440,64 @@ class CeroEngine:
             gen_cfg=gen_cfg,
             use_disk_cache=use_disk_cache,
         )[0]
+
+    def chat_complete(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        gen_cfg: GenerationConfig = GenerationConfig(),
+        n: int = 1,
+        use_disk_cache: bool = True,
+        enable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        """OpenAI-compatible chat completion with automatic shared-schema prefix caching."""
+        full_prompt = format_chat_messages(messages, enable_thinking=enable_thinking)
+        prefix_str, suffix_str = split_cacheable_chat_prefix(full_prompt)
+        n = max(1, int(n))
+
+        if prefix_str:
+            prefix_ids = self._encode(prefix_str)
+            suffix_ids = self._encode(suffix_str)
+        else:
+            all_ids = self._encode(full_prompt)
+            if len(all_ids) > 16:
+                prefix_ids, suffix_ids = all_ids[:-16], all_ids[-16:]
+            else:
+                prefix_ids, suffix_ids = all_ids[: max(1, len(all_ids) - 1)], all_ids[max(1, len(all_ids) - 1) :]
+
+        primed, hit, prime_ms = self.prime_schema_ids(prefix_ids, use_disk_cache=use_disk_cache)
+        gen_ids_list, suf_ms, dec_ms = self.generate_from_primed(
+            primed,
+            [suffix_ids] * n,
+            gen_cfg=gen_cfg,
+        )
+        choices = []
+        comp_tokens = 0
+        for idx, g_ids in enumerate(gen_ids_list):
+            comp_tokens += len(g_ids)
+            finish_reason = "length" if len(g_ids) >= gen_cfg.max_new_tokens else "stop"
+            choices.append(
+                {
+                    "index": idx,
+                    "message": {"role": "assistant", "content": self._decode(g_ids)},
+                    "finish_reason": finish_reason,
+                }
+            )
+        prompt_tokens = len(prefix_ids) + len(suffix_ids)
+        return {
+            "id": f"chatcmpl-{int(time.time() * 1000)}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": self.model_fingerprint,
+            "choices": choices,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": comp_tokens,
+                "total_tokens": prompt_tokens + comp_tokens,
+            },
+            "cero1_meta": {
+                "cache_hit": hit,
+                "prefill_ms": round(prime_ms + suf_ms, 2),
+                "decode_ms": round(dec_ms, 2),
+            },
+        }

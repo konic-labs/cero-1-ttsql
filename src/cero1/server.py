@@ -28,6 +28,20 @@ def make_handler(engine: CeroEngine):
         def do_GET(self) -> None:
             if self.path == "/health":
                 self._send_json(200, {"status": "ok", "model": engine.model_fingerprint})
+            elif self.path == "/v1/models":
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": engine.model_fingerprint,
+                                "object": "model",
+                                "owned_by": "cero1",
+                            }
+                        ],
+                    },
+                )
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -110,6 +124,22 @@ def make_handler(engine: CeroEngine):
                             "decode_ms": results[0].decode_ms if results else 0.0,
                         },
                     )
+                elif self.path == "/v1/chat/completions":
+                    gcfg = GenerationConfig(
+                        max_new_tokens=int(body.get("max_tokens", 512)),
+                        temperature=float(body.get("temperature", 0.0)),
+                        top_k=int(body.get("top_k", 0)),
+                        top_p=float(body.get("top_p", 1.0)),
+                    )
+                    ctk = body.get("chat_template_kwargs") or {}
+                    resp = engine.chat_complete(
+                        body["messages"],
+                        gen_cfg=gcfg,
+                        n=int(body.get("n", 1)),
+                        use_disk_cache=bool(body.get("use_disk_cache", True)),
+                        enable_thinking=bool(ctk.get("enable_thinking", False)),
+                    )
+                    self._send_json(200, resp)
                 else:
                     self._send_json(404, {"error": f"unknown route {self.path}"})
             except Exception as exc:
