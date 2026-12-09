@@ -331,6 +331,9 @@ def _shared_prefix_pass(
     return o, lse
 
 
+_PRIV_SCORE_ELEMS = 1 << 28  # fp32 elements per score block (1 GiB)
+
+
 def _private_suffix_pass(
     q: torch.Tensor,
     k_priv: torch.Tensor,
@@ -348,19 +351,29 @@ def _private_suffix_pass(
     kp = k_priv.repeat_interleave(G_q, dim=1).float() if G_q > 1 else k_priv.float()
     vp = v_priv.repeat_interleave(G_q, dim=1).float() if G_q > 1 else v_priv.float()
 
-    scores = torch.matmul(q.float(), kp.transpose(-2, -1)) * scale  # [B, H_q, Q_len, L_p]
-    if causal and Q_len > 1:
-        q_pos = torch.arange(L_p - Q_len, L_p, device=q.device)[:, None]
-        k_pos = torch.arange(L_p, device=q.device)[None, :]
-        mask = k_pos > q_pos
-        scores = scores.masked_fill(mask[None, None, :, :], float("-inf"))
-    if priv_valid_mask is not None:
-        scores = scores.masked_fill(~priv_valid_mask[:, None, None, :], float("-inf"))
-
-    lse = torch.logsumexp(scores, dim=-1)  # [B, H_q, Q_len]
-    probs = torch.exp(scores - lse.unsqueeze(-1))
-    o = torch.matmul(probs, vp)
-    return o, lse
+    # The fp32 score block is B * H_q * rows * L_p. Long prompts are done in query blocks of about 1 GiB,
+    # so memory grows linearly with prompt length instead of with its square.
+    rows = max(1, min(Q_len, _PRIV_SCORE_ELEMS // max(1, B * H_q * L_p)))
+    kp_t = kp.transpose(-2, -1)
+    k_pos = torch.arange(L_p, device=q.device)[None, :]
+    outs, lses = [], []
+    for s in range(0, Q_len, rows):
+        e = min(Q_len, s + rows)
+        scores = torch.matmul(q[:, :, s:e].float(), kp_t) * scale  # [B, H_q, rows, L_p]
+        if causal and Q_len > 1:
+            q_pos = torch.arange(L_p - Q_len + s, L_p - Q_len + e, device=q.device)[:, None]
+            scores = scores.masked_fill((k_pos > q_pos)[None, None, :, :], float("-inf"))
+        if priv_valid_mask is not None:
+            scores = scores.masked_fill(~priv_valid_mask[:, None, None, :], float("-inf"))
+        lse = torch.logsumexp(scores, dim=-1)  # [B, H_q, rows]
+        probs = torch.exp(scores - lse.unsqueeze(-1))
+        del scores
+        outs.append(torch.matmul(probs, vp))
+        lses.append(lse)
+        del probs
+    if len(outs) == 1:
+        return outs[0], lses[0]
+    return torch.cat(outs, dim=2), torch.cat(lses, dim=2)
 
 
 def shared_prefix_attention(
