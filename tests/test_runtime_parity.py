@@ -382,3 +382,31 @@ def test_openai_chat_completions_endpoint_and_prefix_split(tmp_path: Path) -> No
         server.shutdown()
         server.server_close()
         engine.close()
+
+
+def test_disk_cache_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _, cero_model = _make_paired_models(seed=77)
+    eng_default = CeroEngine(cero_model, _SimpleTokenizer(), device="cpu", dtype=torch.float32)
+    assert eng_default.cache_dir is None
+    primed1, hit1, _ = eng_default.prime_schema_ids([10, 11, 12, 13], use_disk_cache=True)
+    assert hit1 is False
+    # Nothing should be written under $HOME/.cache when cache_dir is not explicitly set.
+    assert not (tmp_path / ".cache").exists()
+    # In-memory active cache still hits on the same schema.
+    _, hit2, _ = eng_default.prime_schema_ids([10, 11, 12, 13], use_disk_cache=True)
+    assert hit2 is True
+    eng_default.close()
+
+    # Opt-in --cache-dir persists and reloads cleanly across engine instances.
+    cdir = tmp_path / "optin_cache"
+    eng_opt = CeroEngine(cero_model, _SimpleTokenizer(), device="cpu", dtype=torch.float32, cache_dir=cdir)
+    _, hit3, _ = eng_opt.prime_schema_ids([10, 11, 12, 13], use_disk_cache=True)
+    assert hit3 is False
+    assert list(cdir.glob("*.pt"))
+    eng_opt.close()
+
+    eng_opt2 = CeroEngine(cero_model, _SimpleTokenizer(), device="cpu", dtype=torch.float32, cache_dir=cdir)
+    _, hit4, _ = eng_opt2.prime_schema_ids([10, 11, 12, 13], use_disk_cache=True)
+    assert hit4 is True
+    eng_opt2.close()

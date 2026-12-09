@@ -180,10 +180,28 @@ class HybridDecodeCache:
         schema_hash: str,
         model_fingerprint: str,
         last_hidden: torch.Tensor,
+        *,
+        consume: bool = False,
     ) -> PrimedSchemaState:
-        """Freeze a B=1 unprimed prefill cache into an immutable PrimedSchemaState."""
+        """Freeze a B=1 unprimed prefill cache into an immutable PrimedSchemaState.
+
+        When `consume=True` and `priv_len == max_priv_len`, transfers ownership of the
+        backing KV buffers directly to avoid duplicating multi-GB long-context KV tensors.
+        """
         if self.batch_size != 1 or self.prefix_len != 0:
             raise ValueError("to_primed_state requires a B=1 unprimed prefill cache")
+        reuse_kv = consume and self.priv_len == self.max_priv_len
+        shared_k = {
+            k: (v.detach() if reuse_kv else v[:, :, : self.priv_len, :].detach().clone())
+            for k, v in self.priv_k.items()
+        }
+        shared_v = {
+            k: (v.detach() if reuse_kv else v[:, :, : self.priv_len, :].detach().clone())
+            for k, v in self.priv_v.items()
+        }
+        if consume:
+            self.priv_k.clear()
+            self.priv_v.clear()
         return PrimedSchemaState(
             schema_hash=schema_hash,
             model_fingerprint=model_fingerprint,
@@ -191,8 +209,8 @@ class HybridDecodeCache:
             last_hidden=last_hidden.detach().clone(),
             conv_states={k: v.detach().clone() for k, v in self.conv_states.items()},
             gdn_states={k: v.detach().clone() for k, v in self.gdn_states.items()},
-            shared_k={k: v[:, :, : self.priv_len, :].detach().clone() for k, v in self.priv_k.items()},
-            shared_v={k: v[:, :, : self.priv_len, :].detach().clone() for k, v in self.priv_v.items()},
+            shared_k=shared_k,
+            shared_v=shared_v,
         )
 
 

@@ -27,7 +27,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sp.add_argument("--model", required=True, help="Local model directory (safetensors + tokenizer.json)")
         sp.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
         sp.add_argument("--quant", default="none", choices=["none", "int8"])
-        sp.add_argument("--cache-dir", default=None)
+        sp.add_argument("--cache-dir", default=None, help="Optional directory for persistent disk schema cache (disabled unless set)")
 
     p_prime = sub.add_parser("prime", help="Prime a schema into the disk state cache")
     _add_common(p_prime)
@@ -118,6 +118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(res.raw_text)
         elif args.cmd == "serve":
+            engine.warmup_b1_decode_graph()
             serve_http(engine, host=args.host, port=args.port, served_model_name=args.served_model_name,
                        request_log=args.request_log)
         elif args.cmd == "bench":

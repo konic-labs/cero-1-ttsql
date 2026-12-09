@@ -257,3 +257,72 @@ def test_sdpa_prefill_unprimed_and_b1_shared_prefix_cuda() -> None:
     sc2 = sc2.masked_fill((k_pos > q_pos)[None, None], float("-inf"))
     ref2 = torch.matmul(torch.softmax(sc2, dim=-1), v_all).bfloat16()
     assert (got2.float() - ref2.float()).abs().max().item() < 2e-2
+
+
+def test_b1_cuda_graph_decode_parity_multi_schema_cuda() -> None:
+    from cero1.config import Qwen35Config
+    from cero1.engine import CeroEngine, GenerationConfig
+    from cero1.model import CeroQwen35Model
+
+    torch.manual_seed(55)
+    device = torch.device("cuda")
+    cfg = Qwen35Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.25,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        eos_token_id=255,
+    )
+    model = CeroQwen35Model(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    model.fuse_projections()
+
+    class _Tok:
+        def encode(self, s: str) -> list[int]:
+            return [ord(c) % 250 for c in s]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ",".join(map(str, ids))
+
+    eng_eager = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, use_cuda_graph=False)
+    eng_graph = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, use_cuda_graph=True)
+    eng_graph.warmup_b1_decode_graph()
+    runner_id = id(eng_graph._b1_graph_runner)
+    assert eng_graph._b1_graph_runner is not None
+
+    # Verify exact parity across two distinct schemas (different L_s) with zero recapture.
+    for prefix_len, suf in [(64, [5, 6, 7, 8, 9]), (192, [11, 12, 13, 14, 15, 16, 17])]:
+        prefix_ids = [20 + (i % 80) for i in range(prefix_len)]
+        p_e, _, _ = eng_eager.prime_schema_ids(prefix_ids, use_disk_cache=False)
+        p_g, _, _ = eng_graph.prime_schema_ids(prefix_ids, use_disk_cache=False)
+        e_out, _, _ = eng_eager.generate_from_primed(
+            p_e, [suf], gen_cfg=GenerationConfig(max_new_tokens=20, temperature=0.0), eos_id=-1
+        )
+        g_out, _, _ = eng_graph.generate_from_primed(
+            p_g, [suf], gen_cfg=GenerationConfig(max_new_tokens=20, temperature=0.0), eos_id=-1
+        )
+        assert g_out == e_out, f"Mismatch at prefix_len={prefix_len}: {g_out} != {e_out}"
+        assert id(eng_graph._b1_graph_runner) == runner_id
+
+    # Verify on_token early stop works identically on the CUDA-Graph path.
+    seen: list[int] = []
+
+    def _stop_after_5(_b: int, tid: int) -> bool:
+        seen.append(tid)
+        return len(seen) < 5
+
+    g_stop, _, _ = eng_graph.generate_from_primed(
+        p_g, [[11, 12, 13]], gen_cfg=GenerationConfig(max_new_tokens=20, temperature=0.0), on_token=_stop_after_5
+    )
+    assert len(seen) == 5 and g_stop[0] == seen
+    eng_eager.close()
+    eng_graph.close()

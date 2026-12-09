@@ -19,6 +19,8 @@ from cero1.cache import (
     compute_model_fingerprint,
     compute_schema_hash,
 )
+from cero1.graph_decode import B1CUDAGraphRunner
+from cero1.kernels.b1_decode_attn import HAS_TRITON as _HAS_B1_GRAPH_TRITON
 from cero1.kernels.lm_head_sampler import fused_lm_head_sample
 from cero1.model import CeroQwen35Model
 from cero1.parse import ParsedOutput, parse_output
@@ -104,24 +106,30 @@ class CeroEngine:
         *,
         device: str | torch.device = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        quant: str = "none",
         model_fingerprint: str = "inmemory",
         cache_dir: str | Path | None = None,
         idle_unload_s: float = 0.0,
+        use_cuda_graph: bool = True,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.target_device = torch.device(device)
         self.dtype = dtype
+        self.quant = quant
         self.model_fingerprint = model_fingerprint
         self.chat_template: str | None = None
-        self.cache_dir = Path(cache_dir) if cache_dir is not None else Path.home() / ".cache" / "cero1" / "schemas"
+        # Opt-in disk cache: only persist primed schema states when --cache-dir is explicitly provided.
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.idle_unload_s = float(idle_unload_s)
+        self.use_cuda_graph = bool(use_cuda_graph)
 
         self._lock = threading.RLock()
         self._on_gpu = self.target_device.type == "cuda" and next(model.parameters()).device.type == "cuda"
         self._last_used = time.monotonic()
         self._active_schema_hash: str | None = None
         self._active_primed: PrimedSchemaState | None = None
+        self._b1_graph_runner: B1CUDAGraphRunner | None = None
 
         self._stop_watchdog = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
@@ -151,6 +159,7 @@ class CeroEngine:
             tok,
             device=dev,
             dtype=dt,
+            quant=quant,
             model_fingerprint=fp,
             cache_dir=cache_dir,
             idle_unload_s=idle_unload_s,
@@ -181,6 +190,7 @@ class CeroEngine:
     def offload_to_cpu(self) -> None:
         """Move model weights and active primed schema state off GPU VRAM to host RAM."""
         with self._lock:
+            self._b1_graph_runner = None
             self.model.to("cpu")
             if self._active_primed is not None:
                 self._active_primed = self._active_primed.to("cpu")
@@ -188,6 +198,29 @@ class CeroEngine:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+    def _get_b1_graph_runner(self) -> B1CUDAGraphRunner | None:
+        if (
+            not self.use_cuda_graph
+            or self.target_device.type != "cuda"
+            or self.dtype not in (torch.bfloat16, torch.float16)
+            or self.quant != "none"
+            or not _HAS_B1_GRAPH_TRITON
+        ):
+            return None
+        if self._b1_graph_runner is None:
+            self._b1_graph_runner = B1CUDAGraphRunner(
+                self.model,
+                device=self.target_device,
+                dtype=self.dtype,
+            )
+        return self._b1_graph_runner
+
+    def warmup_b1_decode_graph(self) -> None:
+        """Pre-capture the single schema-independent B=1 CUDA Graph decode step on GPU."""
+        with self._lock:
+            self.ensure_loaded()
+            self._get_b1_graph_runner()
 
     def ensure_loaded(self) -> None:
         """Ensure model weights are resident on target device (reloads after idle offload)."""
@@ -209,6 +242,7 @@ class CeroEngine:
         self._stop_watchdog.set()
         if self._watchdog_thread is not None:
             self._watchdog_thread.join(timeout=2.0)
+        self._b1_graph_runner = None
 
     @torch.no_grad()
     def prime_schema_ids(
@@ -235,6 +269,9 @@ class CeroEngine:
                     self._active_primed = loaded
                     return loaded, True, (time.perf_counter() - t0) * 1000.0
 
+            # Release previous primed schema KV before allocating a new long-context prefill cache.
+            self._active_schema_hash = None
+            self._active_primed = None
             p_tensor = torch.tensor([prefix_ids], dtype=torch.long, device=self.target_device)
             cache = HybridDecodeCache(
                 self.model.config,
@@ -244,7 +281,7 @@ class CeroEngine:
                 dtype=self.dtype,
             )
             hidden = self.model.forward_hidden(p_tensor, cache, last_only=True)
-            primed = cache.to_primed_state(shash, self.model_fingerprint, hidden[:, -1:, :])
+            primed = cache.to_primed_state(shash, self.model_fingerprint, hidden[:, -1:, :], consume=True)
             if use_disk_cache and self.cache_dir is not None:
                 primed.save_disk(self.cache_dir)
 
@@ -284,6 +321,54 @@ class CeroEngine:
             max_priv = max_q + gen_cfg.max_new_tokens + 1
 
             t_pre = time.perf_counter()
+            if (
+                B == 1
+                and gen_cfg.temperature <= 0.0
+                and gen_cfg.max_new_tokens > 1
+                and max_q > 0
+            ):
+                runner = self._get_b1_graph_runner()
+                if runner is not None:
+                    cache = runner.make_prefill_cache(primed, max_priv)
+                    s_tensor = torch.tensor(suffix_ids_batch, dtype=torch.long, device=self.target_device)
+                    h = self.model.forward_hidden(s_tensor, cache, last_only=True)
+                    prefill_ms = (time.perf_counter() - t_pre) * 1000.0
+
+                    t_dec = time.perf_counter()
+                    next_tok = fused_lm_head_sample(
+                        h[:, -1, :],
+                        self.model.lm_head_weight,
+                        temperature=0.0,
+                    )
+                    if not stop_ids:
+                        tok_buf = torch.empty((1, gen_cfg.max_new_tokens), dtype=torch.long, device=self.target_device)
+                        tok_buf[:, 0] = next_tok
+                        runner.arm(cache, next_tok)
+                        for step in range(1, gen_cfg.max_new_tokens):
+                            tok_buf[:, step] = runner.step()
+                        torch.cuda.synchronize()
+                        decode_ms = (time.perf_counter() - t_dec) * 1000.0
+                        self._last_used = time.monotonic()
+                        return tok_buf.tolist(), prefill_ms, decode_ms
+
+                    gen_0: list[int] = []
+                    tid = int(next_tok.item())
+                    if tid not in stop_ids:
+                        gen_0.append(tid)
+                        keep_going = True if on_token is None else (on_token(0, tid) is not False)
+                        if keep_going:
+                            runner.arm(cache, next_tok)
+                            for _ in range(1, gen_cfg.max_new_tokens):
+                                tid = int(runner.step().item())
+                                if tid in stop_ids:
+                                    break
+                                gen_0.append(tid)
+                                if on_token is not None and on_token(0, tid) is False:
+                                    break
+                    decode_ms = (time.perf_counter() - t_dec) * 1000.0
+                    self._last_used = time.monotonic()
+                    return [gen_0], prefill_ms, decode_ms
+
             same_len = len({len(s) for s in suffix_ids_batch}) == 1
             if same_len:
                 cache = HybridDecodeCache(
