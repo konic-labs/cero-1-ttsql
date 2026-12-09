@@ -196,3 +196,64 @@ def test_triton_lm_head_b1_and_b4_greedy_parity_cuda() -> None:
         got = fused_lm_head_sample(h, w, temperature=0.0)
         ref = F.linear(h.float(), w.float()).argmax(dim=-1)
         assert torch.equal(got, ref), f"LM head mismatch for B={B}"
+
+
+def test_triton_swiglu_int64_250k_and_pair_cuda() -> None:
+    from cero1.kernels.fused_ops import fused_swiglu, fused_swiglu_pair
+
+    device = torch.device("cuda")
+    # Small exact check for fused_swiglu_pair
+    torch.manual_seed(41)
+    gu = torch.randn(4, 32, 2 * 1024, device=device, dtype=torch.bfloat16)
+    got = fused_swiglu_pair(gu)
+    g, u = torch.chunk(gu, 2, dim=-1)
+    ref = (F.silu(g.float()) * u.float()).bfloat16()
+    assert (got.float() - ref.float()).abs().max().item() < 2e-2
+
+    # 250k x 9216 = 2.304e9 elements (> 2^31-1): previously overflowed int32 and caused Xid 43.
+    g_big = torch.ones((1, 250_000, 9216), device=device, dtype=torch.bfloat16)
+    u_big = torch.full((1, 250_000, 9216), 2.0, device=device, dtype=torch.bfloat16)
+    out_big = fused_swiglu(g_big, u_big)
+    torch.cuda.synchronize()
+    expected = (F.silu(torch.tensor(1.0)) * 2.0).item()
+    assert abs(out_big[0, -1, -1].float().item() - expected) < 2e-2
+    del g_big, u_big, out_big
+    torch.cuda.empty_cache()
+
+
+def test_sdpa_prefill_unprimed_and_b1_shared_prefix_cuda() -> None:
+    torch.manual_seed(43)
+    device = torch.device("cuda")
+    H_q, H_kv, D = 16, 4, 256
+    G_q = H_q // H_kv
+    scale = 1.0 / math.sqrt(D)
+
+    # 1) Unprimed causal prefill (Q_len == L_p)
+    q = torch.randn(1, H_q, 512, D, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, H_kv, 512, D, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, H_kv, 512, D, device=device, dtype=torch.bfloat16)
+    got = shared_prefix_attention(q, None, None, k, v, scale=scale, causal_priv=True)
+    # Exact FP32 causal reference
+    kf = k.repeat_interleave(G_q, dim=1).float()
+    vf = v.repeat_interleave(G_q, dim=1).float()
+    sc = torch.matmul(q.float(), kf.transpose(-2, -1)) * scale
+    mask = torch.triu(torch.ones(512, 512, device=device, dtype=torch.bool), diagonal=1)
+    sc = sc.masked_fill(mask[None, None], float("-inf"))
+    ref = torch.matmul(torch.softmax(sc, dim=-1), vf).bfloat16()
+    assert (got.float() - ref.float()).abs().max().item() < 2e-2
+
+    # 2) B=1 shared prefix + causal suffix prefill (causal_lower_right)
+    ks = torch.randn(1, H_kv, 300, D, device=device, dtype=torch.bfloat16)
+    vs = torch.randn(1, H_kv, 300, D, device=device, dtype=torch.bfloat16)
+    kp = torch.randn(1, H_kv, 200, D, device=device, dtype=torch.bfloat16)
+    vp = torch.randn(1, H_kv, 200, D, device=device, dtype=torch.bfloat16)
+    qp = torch.randn(1, H_q, 200, D, device=device, dtype=torch.bfloat16)
+    got2 = shared_prefix_attention(qp, ks, vs, kp, vp, scale=scale, causal_priv=True)
+    k_all = torch.cat([ks, kp], dim=2).repeat_interleave(G_q, dim=1).float()
+    v_all = torch.cat([vs, vp], dim=2).repeat_interleave(G_q, dim=1).float()
+    sc2 = torch.matmul(qp.float(), k_all.transpose(-2, -1)) * scale
+    q_pos = torch.arange(300, 500, device=device)[:, None]
+    k_pos = torch.arange(500, device=device)[None, :]
+    sc2 = sc2.masked_fill((k_pos > q_pos)[None, None], float("-inf"))
+    ref2 = torch.matmul(torch.softmax(sc2, dim=-1), v_all).bfloat16()
+    assert (got2.float() - ref2.float()).abs().max().item() < 2e-2

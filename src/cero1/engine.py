@@ -243,7 +243,7 @@ class CeroEngine:
                 device=self.target_device,
                 dtype=self.dtype,
             )
-            hidden = self.model.forward_hidden(p_tensor, cache)
+            hidden = self.model.forward_hidden(p_tensor, cache, last_only=True)
             primed = cache.to_primed_state(shash, self.model_fingerprint, hidden[:, -1:, :])
             if use_disk_cache and self.cache_dir is not None:
                 primed.save_disk(self.cache_dir)
@@ -295,7 +295,7 @@ class CeroEngine:
                     primed=primed,
                 )
                 s_tensor = torch.tensor(suffix_ids_batch, dtype=torch.long, device=self.target_device)
-                h = self.model.forward_hidden(s_tensor, cache)
+                h = self.model.forward_hidden(s_tensor, cache, last_only=True)
                 last_h = h[:, -1, :]  # [B, D]
             else:
                 # Exact ragged suffix prefill: each short question suffix runs cleanly with zero pad tokens
@@ -322,7 +322,7 @@ class CeroEngine:
                         primed=primed,
                     )
                     sub_t = torch.tensor([s_ids], dtype=torch.long, device=self.target_device)
-                    sub_h = self.model.forward_hidden(sub_t, sub_cache)
+                    sub_h = self.model.forward_hidden(sub_t, sub_cache, last_only=True)
                     last_h_list.append(sub_h[:, -1, :])
 
                     q_len = len(s_ids)

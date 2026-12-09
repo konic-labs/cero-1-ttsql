@@ -26,8 +26,8 @@ if _HAS_TRITON:
         eps: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        cols = tl.arange(0, BLOCK_N)
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_N).to(tl.int64)
         mask = cols < N
         x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -48,8 +48,8 @@ if _HAS_TRITON:
         eps: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        cols = tl.arange(0, BLOCK_N)
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_N).to(tl.int64)
         mask = cols < N
         x = tl.load(X_ptr + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
         r = tl.load(R_ptr + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
@@ -72,8 +72,8 @@ if _HAS_TRITON:
         eps: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        cols = tl.arange(0, BLOCK_N)
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_N).to(tl.int64)
         mask = cols < N
         x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(G_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
@@ -92,13 +92,31 @@ if _HAS_TRITON:
         n_elements,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        # int64 offsets: 250k tokens x 9216 hidden = 2.304e9 > 2^31-1.
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         mask = offs < n_elements
         g = tl.load(G_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         u = tl.load(U_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         out = (g * tl.sigmoid(g)) * u
         tl.store(O_ptr + offs, out, mask=mask)
+
+    @triton.jit
+    def _fused_swiglu_pair_kernel(
+        GU_ptr,     # [rows, 2 * I] contiguous
+        O_ptr,      # [rows, I] contiguous
+        I: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        offs = pid_c * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < I
+        base_gu = row * (2 * I)
+        g = tl.load(GU_ptr + base_gu + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(GU_ptr + base_gu + I + offs, mask=mask, other=0.0).to(tl.float32)
+        out = (g * tl.sigmoid(g)) * u
+        tl.store(O_ptr + row * I + offs, out, mask=mask)
 
     @triton.jit
     def _conv1d_silu_decode_k4_kernel(
@@ -116,9 +134,9 @@ if _HAS_TRITON:
         C,
         BLOCK_C: tl.constexpr,
     ):
-        b = tl.program_id(0)
-        pid_c = tl.program_id(1)
-        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        b = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
         mask_c = offs_c < C
 
         s_base = State_ptr + b * stride_sb + offs_c * stride_sc
@@ -211,7 +229,7 @@ def rmsnorm_gated(
 
 
 def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """Fused `silu(gate) * up`."""
+    """Fused `silu(gate) * up` with int64 element indexing for 250k+ token prompts."""
     if _HAS_TRITON and gate.is_cuda:
         g = gate.contiguous()
         u = up.contiguous()
@@ -224,20 +242,28 @@ def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return (F.silu(gate.float()) * up.float()).to(gate.dtype)
 
 
+def fused_swiglu_pair(gate_up: torch.Tensor) -> torch.Tensor:
+    """Fused `silu(gate_up[..., :I]) * gate_up[..., I:]` with zero intermediate split copies."""
+    orig_shape = gate_up.shape
+    half = orig_shape[-1] // 2
+    if _HAS_TRITON and gate_up.is_cuda:
+        gu2d = gate_up.contiguous().view(-1, half * 2)
+        rows = gu2d.shape[0]
+        out = torch.empty((rows, half), device=gate_up.device, dtype=gate_up.dtype)
+        block = 1024
+        grid = (rows, (half + block - 1) // block)
+        _fused_swiglu_pair_kernel[grid](gu2d, out, I=half, BLOCK=block)
+        return out.view(*orig_shape[:-1], half)
+    g, u = torch.chunk(gate_up, 2, dim=-1)
+    return (F.silu(g.float()) * u.float()).to(gate_up.dtype)
+
+
 def conv1d_silu_decode_step(
     x_bc: torch.Tensor,
     conv_state: torch.Tensor,
     weight: torch.Tensor,
 ) -> torch.Tensor:
-    """Single-token causal depthwise conv1d + SiLU updating `conv_state` [B, C, K-1] in-place.
-
-    Args:
-      x_bc: `[B, C]` single-token input
-      conv_state: `[B, C, K-1]` causal state (mutated in-place)
-      weight: `[C, 1, K]` depthwise conv1d weight
-    Returns:
-      `[B, C]` output after depthwise conv1d + SiLU.
-    """
+    """Single-token causal depthwise conv1d + SiLU updating `conv_state` [B, C, K-1] in-place."""
     B, C = x_bc.shape
     K = weight.shape[-1]
     if _HAS_TRITON and x_bc.is_cuda and K == 4 and conv_state.shape[-1] == 3:

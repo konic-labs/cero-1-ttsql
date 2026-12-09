@@ -22,6 +22,7 @@ from cero1.kernels.fused_ops import (
     conv1d_silu_decode_step,
     fused_residual_rmsnorm,
     fused_swiglu,
+    fused_swiglu_pair,
     rmsnorm_gated,
     rmsnorm_zero_centered,
 )
@@ -318,8 +319,7 @@ class SwiGLUMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.gate_up_proj is not None:
-            g, u = torch.chunk(self.gate_up_proj(x), 2, dim=-1)
-            return self.down_proj(fused_swiglu(g, u))
+            return self.down_proj(fused_swiglu_pair(self.gate_up_proj(x)))
         return self.down_proj(fused_swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
@@ -373,9 +373,29 @@ class CeroQwen35Model(nn.Module):
         return self.embed_tokens.weight
 
     @torch.no_grad()
-    def forward_hidden(self, input_ids: torch.Tensor, cache: HybridDecodeCache) -> torch.Tensor:
+    def forward_hidden(
+        self,
+        input_ids: torch.Tensor,
+        cache: HybridDecodeCache,
+        *,
+        prefill_chunk: int = 32768,
+        last_only: bool = False,
+    ) -> torch.Tensor:
         """Run one prefill or decode step through all layers and advance `cache.priv_len`."""
         B, S = input_ids.shape
+        if S > prefill_chunk > 0:
+            chunks = []
+            for s0 in range(0, S, prefill_chunk):
+                s1 = min(S, s0 + prefill_chunk)
+                h_c = self.forward_hidden(
+                    input_ids[:, s0:s1], cache, prefill_chunk=prefill_chunk, last_only=False
+                )
+                if last_only:
+                    if s1 == S:
+                        return h_c[:, -1:, :]
+                else:
+                    chunks.append(h_c)
+            return torch.cat(chunks, dim=1)
         if cache.pos_offsets is not None:
             pos_ids = cache.pos_offsets.unsqueeze(1) + torch.arange(S, device=input_ids.device, dtype=torch.long).unsqueeze(0)
         else:
@@ -390,7 +410,7 @@ class CeroQwen35Model(nn.Module):
             hidden = layer(hidden, cos, sin, cache)
         hidden = rmsnorm_zero_centered(hidden, self.norm_weight, self.config.rms_norm_eps)
         cache.advance(S)
-        return hidden
+        return hidden[:, -1:, :] if last_only else hidden
 
     def fuse_projections(self) -> None:
         """Pack per-layer input projections (QKV, GDN in_proj, MLP gate+up) to reduce decode kernel launches."""

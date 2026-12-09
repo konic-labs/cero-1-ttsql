@@ -18,6 +18,12 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
+
+try:
+    from torch.nn.attention.bias import causal_lower_right as _causal_lower_right
+except Exception:
+    _causal_lower_right = None
 
 try:
     import triton
@@ -86,10 +92,10 @@ if _HAS_TRITON:
         BLOCK_N: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
-        pid_h = tl.program_id(1)
+        pid_h = tl.program_id(1).to(tl.int64)
 
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_d = tl.arange(0, D)
+        offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_d = tl.arange(0, D).to(tl.int64)
         mask_m = offs_m < M
 
         q_ptrs = Q_ptr + pid_h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
@@ -100,7 +106,7 @@ if _HAS_TRITON:
         acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
 
         for start_n in range(0, L_s, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
+            offs_n = start_n.to(tl.int64) + tl.arange(0, BLOCK_N).to(tl.int64)
             mask_n = offs_n < L_s
 
             k_ptrs = K_ptr + pid_h * stride_kh + offs_n[:, None] * stride_kl + offs_d[None, :] * stride_kd
@@ -157,11 +163,11 @@ if _HAS_TRITON:
         BLOCK_N: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
-        pid_h = tl.program_id(1)
-        pid_s = tl.program_id(2)
+        pid_h = tl.program_id(1).to(tl.int64)
+        pid_s = tl.program_id(2).to(tl.int64)
 
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_d = tl.arange(0, D)
+        offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_d = tl.arange(0, D).to(tl.int64)
         mask_m = offs_m < M
 
         start_s = pid_s * split_len
@@ -189,7 +195,7 @@ if _HAS_TRITON:
         acc = tl.zeros([BLOCK_M, D], dtype=tl.float32)
 
         for start_n in range(start_s, end_s, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
+            offs_n = start_n.to(tl.int64) + tl.arange(0, BLOCK_N).to(tl.int64)
             mask_n = offs_n < end_s
 
             k_ptrs = K_ptr + pid_h * stride_kh + offs_n[:, None] * stride_kl + offs_d[None, :] * stride_kd
@@ -413,13 +419,52 @@ def shared_prefix_attention(
         o_s, _ = _shared_prefix_pass(q, k_shared, v_shared, scale, num_splits=num_splits)
         return o_s.to(in_dtype)
 
+    B, H_q, Q_len, _ = q.shape
+    use_sdpa = (
+        q.is_cuda
+        and in_dtype in (torch.bfloat16, torch.float16)
+        and priv_valid_mask is None
+    )
+
     if has_priv and not has_shared:
+        L_p = k_priv.shape[2]
+        if use_sdpa and (Q_len > 1 or L_p <= 8192):
+            enable_gqa = H_q != k_priv.shape[1]
+            if not causal_priv or Q_len == 1:
+                return F.scaled_dot_product_attention(
+                    q, k_priv, v_priv, is_causal=False, scale=scale, enable_gqa=enable_gqa
+                )
+            if Q_len == L_p:
+                return F.scaled_dot_product_attention(
+                    q, k_priv, v_priv, is_causal=True, scale=scale, enable_gqa=enable_gqa
+                )
+            if _causal_lower_right is not None:
+                return F.scaled_dot_product_attention(
+                    q,
+                    k_priv,
+                    v_priv,
+                    attn_mask=_causal_lower_right(Q_len, L_p),
+                    scale=scale,
+                    enable_gqa=enable_gqa,
+                )
         o_p, _ = _private_suffix_pass(
             q, k_priv, v_priv, scale, causal=causal_priv, priv_valid_mask=priv_valid_mask
         )
         return o_p.to(in_dtype)
 
+    # B == 1 shared-prefix prefill (chat / agent long suffixes): concat KV (zero batch duplication)
+    # and run Flash/Efficient SDPA with bottom-right causal mask.
+    if use_sdpa and B == 1 and Q_len > 1 and (not causal_priv or _causal_lower_right is not None):
+        k_all = torch.cat([k_shared, k_priv], dim=2)
+        v_all = torch.cat([v_shared, v_priv], dim=2)
+        enable_gqa = H_q != k_all.shape[1]
+        mask = _causal_lower_right(Q_len, k_all.shape[2]) if causal_priv else None
+        return F.scaled_dot_product_attention(
+            q, k_all, v_all, attn_mask=mask, scale=scale, enable_gqa=enable_gqa
+        )
+
     # Exact online-softmax LSE merge of shared schema prefix and private question suffix
+    # (used for B > 1 Hydragen shared-prefix batching and zero-copy B=1 decode).
     o_s, lse_s = _shared_prefix_pass(q, k_shared, v_shared, scale, num_splits=num_splits)
     o_p, lse_p = _private_suffix_pass(
         q, k_priv, v_priv, scale, causal=causal_priv, priv_valid_mask=priv_valid_mask
