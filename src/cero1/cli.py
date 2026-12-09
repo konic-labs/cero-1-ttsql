@@ -50,6 +50,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
     p_serve.add_argument("--idle-unload-s", type=float, default=0.0)
+    p_serve.add_argument("--served-model-name", default=None, help="Model id shown by /v1/models (default: weights fingerprint)")
+    p_serve.add_argument("--request-log", default=None, help="Append one JSON line per chat request (prompt tail, raw output, tool calls)")
 
     p_bench = sub.add_parser("bench", help="Benchmark shared-schema prime-and-fork batched decode throughput")
     _add_common(p_bench)
@@ -116,7 +118,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(res.raw_text)
         elif args.cmd == "serve":
-            serve_http(engine, host=args.host, port=args.port)
+            serve_http(engine, host=args.host, port=args.port, served_model_name=args.served_model_name,
+                       request_log=args.request_log)
         elif args.cmd == "bench":
             prefix_ids = [100 + (i % 500) for i in range(args.schema_tokens)]
             suffix_batch = [[600 + ((b * 37 + i) % 500) for i in range(args.question_tokens)] for b in range(args.batch_size)]

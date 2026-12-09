@@ -1,16 +1,22 @@
-"""Lean stdlib HTTP server for Cero-1 (/health, /v1/sql, /v1/sql/batch, /v1/prime)."""
+"""Lean stdlib HTTP server for Cero-1 (/health, /v1/models, /v1/chat/completions, /v1/sql, /v1/sql/batch, /v1/prime)."""
 
 from __future__ import annotations
 
 import json
+import queue
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from cero1.chat import ContentStreamer
 from cero1.engine import CeroEngine, GenerationConfig
 
 
-def make_handler(engine: CeroEngine):
+def make_handler(engine: CeroEngine, served_model_name: str | None = None, request_log: str | None = None):
+    name = served_model_name or engine.model_fingerprint
+    log_lock = threading.Lock()
+
     class CeroRequestHandler(BaseHTTPRequestHandler):
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -35,7 +41,7 @@ def make_handler(engine: CeroEngine):
                         "object": "list",
                         "data": [
                             {
-                                "id": engine.model_fingerprint,
+                                "id": name,
                                 "object": "model",
                                 "owned_by": "cero1",
                             }
@@ -125,25 +131,170 @@ def make_handler(engine: CeroEngine):
                         },
                     )
                 elif self.path == "/v1/chat/completions":
-                    gcfg = GenerationConfig(
-                        max_new_tokens=int(body.get("max_tokens", 512)),
-                        temperature=float(body.get("temperature", 0.0)),
-                        top_k=int(body.get("top_k", 0)),
-                        top_p=float(body.get("top_p", 1.0)),
-                    )
-                    ctk = body.get("chat_template_kwargs") or {}
-                    resp = engine.chat_complete(
-                        body["messages"],
-                        gen_cfg=gcfg,
-                        n=int(body.get("n", 1)),
-                        use_disk_cache=bool(body.get("use_disk_cache", True)),
-                        enable_thinking=bool(ctk.get("enable_thinking", False)),
-                    )
-                    self._send_json(200, resp)
+                    self._chat(body)
                 else:
                     self._send_json(404, {"error": f"unknown route {self.path}"})
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
+
+        def _gen_cfg(self, body: dict[str, Any]) -> GenerationConfig:
+            temp, top_p = body.get("temperature"), body.get("top_p")
+            return GenerationConfig(
+                max_new_tokens=int(body.get("max_completion_tokens") or body.get("max_tokens") or 512),
+                temperature=0.0 if temp is None else float(temp),
+                top_k=int(body.get("top_k") or 0),
+                top_p=1.0 if top_p is None else float(top_p),
+            )
+
+        def _chat(self, body: dict[str, Any]) -> None:
+            t0 = time.time()
+            ctk = body.get("chat_template_kwargs") or {}
+            kw: dict[str, Any] = {
+                "tools": body.get("tools") or None,
+                "gen_cfg": self._gen_cfg(body),
+                "enable_thinking": bool(ctk.get("enable_thinking", False)),
+                "use_disk_cache": bool(body.get("use_disk_cache", True)),
+            }
+            if body.get("stream"):
+                self._stream(body, kw, t0)
+                return
+            try:
+                resp = engine.chat_complete(body["messages"], n=int(body.get("n", 1)), **kw)
+            except Exception as exc:
+                self._log(body, {"error": str(exc)}, t0)
+                raise
+            resp["model"] = name
+            self._send_json(200, resp)
+            self._log(body, resp, t0)
+
+        def _stream(self, body: dict[str, Any], kw: dict[str, Any], t0: float) -> None:
+            tokens: queue.Queue = queue.Queue()
+            cancel = threading.Event()
+            out: dict[str, Any] = {}
+
+            def on_token(_b: int, tid: int) -> bool:
+                tokens.put(tid)
+                return not cancel.is_set()
+
+            def run() -> None:
+                try:
+                    out["resp"] = engine.chat_complete(body["messages"], n=1, on_token=on_token, **kw)
+                except Exception as exc:  # reported to the client as an SSE error event
+                    out["err"] = exc
+                finally:
+                    tokens.put(None)
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
+            include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            alive = True
+
+            def send(obj: dict[str, Any]) -> None:
+                nonlocal alive
+                if not alive:
+                    return
+                try:
+                    self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    alive = False
+                    cancel.set()
+
+            def chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
+                return {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": name,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                }
+
+            send(chunk({"role": "assistant", "content": ""}))
+            ids: list[int] = []
+            streamer = ContentStreamer()
+            done = False
+            while not done:
+                items = [tokens.get()]
+                while True:
+                    try:
+                        items.append(tokens.get_nowait())
+                    except queue.Empty:
+                        break
+                for it in items:
+                    if it is None:
+                        done = True
+                    else:
+                        ids.append(it)
+                if ids and alive and not streamer.stopped:
+                    delta = streamer.feed(engine._decode(ids))
+                    if delta:
+                        send(chunk({"content": delta}))
+            worker.join()
+            if "err" in out:
+                send({"error": {"message": str(out["err"]), "type": "server_error"}})
+                self._log(body, {"error": str(out["err"])}, t0)
+            else:
+                resp = out["resp"]
+                resp["model"] = name
+                choice = resp["choices"][0]
+                calls = choice["message"].get("tool_calls") or []
+                rest = streamer.finish(resp["cero1_meta"]["raw_text"][0], bool(calls))
+                if rest:
+                    send(chunk({"content": rest}))
+                for i, c in enumerate(calls):
+                    send(chunk({"tool_calls": [{"index": i, "id": c["id"], "type": "function", "function": c["function"]}]}))
+                send(chunk({}, choice["finish_reason"]))
+                if include_usage:
+                    send({"id": cid, "object": "chat.completion.chunk", "created": created, "model": name,
+                          "choices": [], "usage": resp["usage"]})
+                self._log(body, resp, t0)
+            if alive:
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _log(self, body: dict[str, Any], resp: dict[str, Any], t0: float) -> None:
+            if request_log is None:
+                return
+            msgs = body.get("messages") or []
+            last = msgs[-1] if msgs else {}
+            text = last.get("content")
+            if isinstance(text, list):
+                text = " ".join(str(p.get("text", "")) for p in text if isinstance(p, dict))
+            rec: dict[str, Any] = {
+                "ts": round(t0, 3),
+                "secs": round(time.time() - t0, 3),
+                "stream": bool(body.get("stream")),
+                "n_messages": len(msgs),
+                "last_role": last.get("role"),
+                "last_content": str(text or "")[:4000],
+                "tools": [str((t.get("function") or t).get("name")) for t in (body.get("tools") or [])],
+                "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"),
+                "temperature": body.get("temperature"),
+            }
+            if "error" in resp:
+                rec["error"] = resp["error"]
+            else:
+                ch, meta = resp["choices"][0], resp["cero1_meta"]
+                rec.update(
+                    finish_reason=ch["finish_reason"],
+                    content=ch["message"].get("content"),
+                    tool_calls=ch["message"].get("tool_calls"),
+                    raw_text=meta["raw_text"][0],
+                    usage=resp["usage"],
+                    cache_hit=meta["cache_hit"],
+                    prefill_ms=meta["prefill_ms"],
+                    decode_ms=meta["decode_ms"],
+                )
+            with log_lock, open(request_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
         def log_message(self, fmt: str, *args: Any) -> None:
             ts = time.strftime("%H:%M:%S")
@@ -152,8 +303,14 @@ def make_handler(engine: CeroEngine):
     return CeroRequestHandler
 
 
-def serve_http(engine: CeroEngine, host: str = "127.0.0.1", port: int = 8080) -> None:
-    server = ThreadingHTTPServer((host, port), make_handler(engine))
+def serve_http(
+    engine: CeroEngine,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    served_model_name: str | None = None,
+    request_log: str | None = None,
+) -> None:
+    server = ThreadingHTTPServer((host, port), make_handler(engine, served_model_name, request_log))
     print(f"[cero1] serving on http://{host}:{port} (model={engine.model_fingerprint})", flush=True)
     try:
         server.serve_forever()

@@ -7,11 +7,12 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import torch
 from tokenizers import Tokenizer
 
+from cero1.chat import load_chat_template, normalize_messages, parse_tool_calls, render_chat
 from cero1.cache import (
     HybridDecodeCache,
     PrimedSchemaState,
@@ -108,6 +109,7 @@ class CeroEngine:
         self.target_device = torch.device(device)
         self.dtype = dtype
         self.model_fingerprint = model_fingerprint
+        self.chat_template: str | None = None
         self.cache_dir = Path(cache_dir) if cache_dir is not None else Path.home() / ".cache" / "cero1" / "schemas"
         self.idle_unload_s = float(idle_unload_s)
 
@@ -140,7 +142,7 @@ class CeroEngine:
         model = CeroQwen35Model.from_pretrained(root, device=dev, dtype=dt, quant=quant)
         tok = Tokenizer.from_file(str(root / "tokenizer.json"))
         fp = compute_model_fingerprint(root)
-        return cls(
+        eng = cls(
             model,
             tok,
             device=dev,
@@ -149,6 +151,8 @@ class CeroEngine:
             cache_dir=cache_dir,
             idle_unload_s=idle_unload_s,
         )
+        eng.chat_template = load_chat_template(root)
+        return eng
 
     def _encode(self, text: str) -> list[int]:
         if hasattr(self.tokenizer, "encode"):
@@ -263,6 +267,7 @@ class CeroEngine:
         *,
         gen_cfg: GenerationConfig = GenerationConfig(),
         eos_id: int | None = None,
+        on_token: Callable[[int, int], bool | None] | None = None,
     ) -> tuple[list[list[int]], float, float]:
         """Generate completions for B questions sharing one PrimedSchemaState using Hydragen batched attention."""
         with self._lock:
@@ -373,7 +378,10 @@ class CeroEngine:
                                 finished[b_idx] = True
                             else:
                                 generated[b_idx].append(int(tid))
-                                all_done = False
+                                if on_token is not None and on_token(b_idx, int(tid)) is False:
+                                    finished[b_idx] = True
+                                else:
+                                    all_done = False
                     if all_done or step + 1 >= gen_cfg.max_new_tokens:
                         break
                     step_in = next_tok.unsqueeze(1)  # [B, 1]
@@ -445,14 +453,30 @@ class CeroEngine:
         self,
         messages: Sequence[dict[str, Any]],
         *,
+        tools: Sequence[dict[str, Any]] | None = None,
         gen_cfg: GenerationConfig = GenerationConfig(),
         n: int = 1,
         use_disk_cache: bool = True,
         enable_thinking: bool = False,
+        on_token: Callable[[int, int], bool | None] | None = None,
     ) -> dict[str, Any]:
-        """OpenAI-compatible chat completion with automatic shared-schema prefix caching."""
-        full_prompt = format_chat_messages(messages, enable_thinking=enable_thinking)
-        prefix_str, suffix_str = split_cacheable_chat_prefix(full_prompt)
+        """OpenAI-compatible chat completion: the model's own chat template, tool calls, shared-prefix caching."""
+        msgs = normalize_messages(messages)
+        tools = list(tools) if tools else None
+        if self.chat_template is not None:
+            full_prompt = render_chat(self.chat_template, msgs, tools=tools, enable_thinking=enable_thinking)
+        elif tools:
+            raise ValueError("tool calling needs the model's chat_template.jinja")
+        else:
+            full_prompt = format_chat_messages(msgs, enable_thinking=enable_thinking)
+
+        sys_end = full_prompt.find("<|im_end|>\n") + len("<|im_end|>\n")
+        if (tools or len(msgs) > 2) and full_prompt.startswith("<|im_start|>system\n") and 0 < sys_end < len(full_prompt):
+            # Agent and multi-turn chats: the system block (prompt and tools) is what every turn shares.
+            prefix_str, suffix_str = full_prompt[:sys_end], full_prompt[sys_end:]
+            use_disk_cache = False
+        else:
+            prefix_str, suffix_str = split_cacheable_chat_prefix(full_prompt)
         n = max(1, int(n))
 
         if prefix_str:
@@ -465,25 +489,38 @@ class CeroEngine:
             else:
                 prefix_ids, suffix_ids = all_ids[: max(1, len(all_ids) - 1)], all_ids[max(1, len(all_ids) - 1) :]
 
+        prompt_tokens = len(prefix_ids) + len(suffix_ids)
+        limit = int(getattr(self.model.config, "max_position_embeddings", 0) or 262144)
+        if prompt_tokens + gen_cfg.max_new_tokens > limit:
+            raise ValueError(
+                f"prompt ({prompt_tokens} tokens) plus max_tokens ({gen_cfg.max_new_tokens}) exceeds the context window ({limit})"
+            )
+
         primed, hit, prime_ms = self.prime_schema_ids(prefix_ids, use_disk_cache=use_disk_cache)
         gen_ids_list, suf_ms, dec_ms = self.generate_from_primed(
             primed,
             [suffix_ids] * n,
             gen_cfg=gen_cfg,
+            on_token=on_token,
         )
         choices = []
+        raws: list[str] = []
         comp_tokens = 0
         for idx, g_ids in enumerate(gen_ids_list):
             comp_tokens += len(g_ids)
-            finish_reason = "length" if len(g_ids) >= gen_cfg.max_new_tokens else "stop"
-            choices.append(
-                {
-                    "index": idx,
-                    "message": {"role": "assistant", "content": self._decode(g_ids)},
-                    "finish_reason": finish_reason,
-                }
-            )
-        prompt_tokens = len(prefix_ids) + len(suffix_ids)
+            raw = self._decode(g_ids)
+            raws.append(raw)
+            content, calls = parse_tool_calls(raw, tools) if tools else (raw, [])
+            message: dict[str, Any] = {"role": "assistant", "content": content.strip() if calls else content}
+            if calls:
+                message["tool_calls"] = calls
+                if not message["content"]:
+                    message["content"] = None
+            if len(g_ids) >= gen_cfg.max_new_tokens:
+                finish_reason = "length"
+            else:
+                finish_reason = "tool_calls" if calls else "stop"
+            choices.append({"index": idx, "message": message, "finish_reason": finish_reason})
         return {
             "id": f"chatcmpl-{int(time.time() * 1000)}",
             "object": "chat.completion",
@@ -497,7 +534,9 @@ class CeroEngine:
             },
             "cero1_meta": {
                 "cache_hit": hit,
+                "cached_prompt_tokens": len(prefix_ids) if hit else 0,
                 "prefill_ms": round(prime_ms + suf_ms, 2),
                 "decode_ms": round(dec_ms, 2),
+                "raw_text": raws,
             },
         }
