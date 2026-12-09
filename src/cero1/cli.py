@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from pathlib import Path
 from typing import Sequence
@@ -12,6 +13,25 @@ import torch
 
 from cero1.engine import CeroEngine, GenerationConfig
 from cero1.server import serve_http
+
+
+def _resolve_model(spec: str) -> str:
+    """A local model directory, or a Hugging Face repo id (for example konic-labs/cero-1-ttsql), downloaded once into the HF cache."""
+    local = Path(spec).expanduser()
+    if local.is_dir():
+        return str(local)
+    if spec.startswith((".", "/", "~")) or not re.fullmatch(r"[\w.-]+/[\w.-]+", spec):
+        raise SystemExit(f"--model {spec!r}: no such local directory")
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import RepositoryNotFoundError
+
+    try:
+        return snapshot_download(spec, allow_patterns=["*.json", "*.jinja", "*.safetensors", "LICENSE", "README.md"])
+    except RepositoryNotFoundError:
+        raise SystemExit(
+            f"--model {spec!r}: not a local directory, and no Hugging Face repo by that id is visible to you "
+            "(for a private repo, log in with `hf auth login` or set HF_TOKEN)"
+        ) from None
 
 
 def _read_schema(schema_arg: str) -> str:
@@ -24,7 +44,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def _add_common(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--model", required=True, help="Local model directory (safetensors + tokenizer.json)")
+        sp.add_argument("--model", required=True, help="Local model directory, or a Hugging Face repo id such as konic-labs/cero-1-ttsql")
         sp.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
         sp.add_argument("--quant", default="none", choices=["none", "int8"])
         sp.add_argument("--cache-dir", default=None, help="Optional directory for persistent disk schema cache (disabled unless set)")
@@ -64,7 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     engine = CeroEngine.from_pretrained(
-        args.model,
+        _resolve_model(args.model),
         device=args.device,
         quant=args.quant,
         cache_dir=args.cache_dir,
