@@ -74,7 +74,11 @@ def format_chat_messages(messages: Sequence[dict[str, Any]], *, enable_thinking:
     chunks: list[str] = []
     for m in messages:
         role = str(m.get("role", "user"))
-        content = str(m.get("content", ""))
+        raw = m.get("content", "")
+        if isinstance(raw, list):
+            content = "".join(str(p.get("text", "")) for p in raw if isinstance(p, dict))
+        else:
+            content = "" if raw is None else str(raw)
         chunks.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
     chunks.append("<|im_start|>assistant\n" if enable_thinking else "<|im_start|>assistant\n<think>\n\n</think>\n\n")
     return "".join(chunks)
@@ -470,8 +474,9 @@ class CeroEngine:
         else:
             full_prompt = format_chat_messages(msgs, enable_thinking=enable_thinking)
 
-        sys_end = full_prompt.find("<|im_end|>\n") + len("<|im_end|>\n")
-        if (tools or len(msgs) > 2) and full_prompt.startswith("<|im_start|>system\n") and 0 < sys_end < len(full_prompt):
+        sys_idx = full_prompt.find("<|im_end|>\n")
+        sys_end = sys_idx + len("<|im_end|>\n")
+        if (tools or len(msgs) > 2) and full_prompt.startswith("<|im_start|>system\n") and sys_idx > 0 and sys_end < len(full_prompt):
             # Agent and multi-turn chats: the system block (prompt and tools) is what every turn shares.
             prefix_str, suffix_str = full_prompt[:sys_end], full_prompt[sys_end:]
             use_disk_cache = False
