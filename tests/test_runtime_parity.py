@@ -410,3 +410,35 @@ def test_disk_cache_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     _, hit4, _ = eng_opt2.prime_schema_ids([10, 11, 12, 13], use_disk_cache=True)
     assert hit4 is True
     eng_opt2.close()
+
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))]
+)
+@torch.no_grad()
+def test_ragged_batch_ignores_garbage_in_padding(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ragged suffixes leave a masked gap in the private KV cache, and masked probabilities are 0 while 0 * NaN = NaN.
+    Fill every private cache slot with NaN, then with zeros: the tokens must be the same (regression for '/*!!!!')."""
+    _, cero_model = _make_paired_models(seed=7)
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
+    cero_model = cero_model.to(device=device, dtype=dtype)
+    suffixes = [[50, 51, 52, 53, 54, 55, 56], [60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70], [80, 81, 82, 83, 84]]
+    orig_init = HybridDecodeCache.__init__
+
+    def run(fill: float) -> list[list[int]]:
+        def init(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            orig_init(self, *args, **kwargs)
+            for t in list(self.priv_k.values()) + list(self.priv_v.values()):
+                if isinstance(t, torch.Tensor):
+                    t.fill_(fill)
+
+        monkeypatch.setattr(HybridDecodeCache, "__init__", init)
+        engine = CeroEngine(cero_model, _SimpleTokenizer(), device=device, dtype=dtype, model_fingerprint=f"tiny_{fill}")
+        primed, _, _ = engine.prime_schema_ids(list(range(20, 40)))
+        got, _, _ = engine.generate_from_primed(
+            primed, suffixes, gen_cfg=GenerationConfig(max_new_tokens=8, temperature=0.0), eos_id=-1
+        )
+        return got
+
+    assert run(float("nan")) == run(0.0)

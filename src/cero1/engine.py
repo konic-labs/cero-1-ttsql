@@ -420,6 +420,10 @@ class CeroEngine:
                         else:
                             cache.priv_k[li][b_idx, :, :q_len, :].copy_(sub_cache.priv_k[li][0, :, :q_len, :])
                             cache.priv_v[li][b_idx, :, :q_len, :].copy_(sub_cache.priv_v[li][0, :, :q_len, :])
+                            # The padding between this row's suffix and the longest one is masked out of attention,
+                            # but masked probabilities are 0 and 0 * NaN = NaN: never leave uninitialized memory there.
+                            cache.priv_k[li][b_idx, :, q_len:max_q, :].zero_()
+                            cache.priv_v[li][b_idx, :, q_len:max_q, :].zero_()
 
                 cache.priv_len = max_q
                 last_h = torch.cat(last_h_list, dim=0)  # [B, D]
