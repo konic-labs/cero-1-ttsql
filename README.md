@@ -6,25 +6,26 @@ No vLLM, SGLang, or compiled C++ wheel required.
 
 ## Highlights
 
-- **Shared-schema prime-and-fork + disk cache:** Prefill a large database schema once, persist its hybrid GDN + KV state to disk, and fork concurrent user questions in milliseconds.
+- **Shared-schema prime-and-fork + optional disk cache:** Prefill a large database schema once, keep its hybrid GDN + KV state, and answer later questions on it in milliseconds. Persisting states to disk is opt-in with `--cache-dir` (a 250k-token schema state is about 8 GB).
 - **Hydragen-style shared-schema batched attention (with Split-K):** Reads the shared schema KV cache once from GPU memory across all concurrent questions on the same schema, merging shared prefix and private question suffix with exact online-softmax LSE combining.
 - **Fused public Triton kernels:** Fused dense BF16 GDN decode step, fused W8A16 per-channel weight-only linear, fused 248k LM-head GEMV + sampler, fused causal conv1d + SiLU decode step, and fused zero-centered / gated RMSNorm + residual + SwiGLU, with exact PyTorch fallbacks on CPU.
 - **On-demand GPU memory & stock INT8 mode:** Automatically offloads weights to CPU RAM when idle (`--idle-unload-s`) and supports per-channel INT8 weight-only quantization (`--quant int8`).
-- **OpenAI-compatible HTTP server:** Serves `/v1/chat/completions`, `/v1/models`, `/v1/sql`, `/v1/sql/batch`, `/v1/prime`, and `/health` with automatic shared-schema prefix caching.
+- **Long context:** The model's native 262,144-token window. Prompts are prefilled with BF16 flash attention in 32k-token chunks, and single-request decode runs from one captured CUDA graph.
+- **OpenAI-compatible HTTP server:** Serves `/v1/chat/completions`, `/v1/models`, `/v1/sql`, `/v1/sql/batch`, `/v1/prime`, and `/health` with automatic shared-schema prefix caching. Chat completions support SSE streaming and tool calling: prompts are rendered with the model's own `chat_template.jinja`, and tool calls are parsed into OpenAI `tool_calls`. `--served-model-name` sets the model id and `--request-log` writes one JSON line per request.
 
 ## Quickstart
 
 ```bash
 pip install -e .
 
-# Prime a schema into the local disk cache
-cero1 prime --model /path/to/cero-1 --schema schema.sql --dialect sqlite
+# Prime a schema into a disk cache (the disk cache is used only when --cache-dir is set)
+cero1 prime --model /path/to/cero-1 --cache-dir ~/.cache/cero1 --schema schema.sql --dialect sqlite
 
 # Answer a single question (`ask` and `query` are aliases)
 cero1 ask --model /path/to/cero-1 --schema schema.sql --question "Top 5 customers by revenue"
 
 # Start the HTTP server (OpenAI /v1/chat/completions + /v1/sql)
-cero1 serve --model /path/to/cero-1 --port 8080 --idle-unload-s 300
+cero1 serve --model /path/to/cero-1 --port 8080 --served-model-name cero-1-ttsql-4b --idle-unload-s 300
 
 # Benchmark shared-schema batched throughput (BF16 or fused W8A16 INT8)
 cero1 bench --model /path/to/cero-1 --schema-tokens 8192 --batch-size 32 --gen-tokens 64 --quant none --disk-cache --offload
@@ -32,9 +33,24 @@ cero1 bench --model /path/to/cero-1 --schema-tokens 8192 --batch-size 32 --gen-t
 
 ## Verified Benchmarks (NVIDIA RTX PRO 6000 Blackwell 96 GB)
 
-All 18 CPU + CUDA Triton kernel and runtime parity tests pass (`pytest tests/ -v`), and real 4B weight parity against HuggingFace `Qwen3_5ForCausalLM` achieves **0.999942** logit cosine similarity (`max_abs_diff = 0.0938`) and **32/32 exact greedy token match**.
+All 27 CPU + CUDA kernel, runtime and server tests pass (`pytest tests/ -v`). Real 4B weight parity against HuggingFace `Qwen3_5ForCausalLM` achieves **0.999942** logit cosine similarity (`max_abs_diff = 0.0938`) and **32/32 exact greedy token match**. Greedy answers from the server match vLLM token for token on 12/12 held-out evaluation prompts and on 5/5 long prompts of 18k to 57k tokens.
+
+### Single Request Through the HTTP Server (BF16, greedy, streamed)
+
+| Prompt tokens | First token, new schema | First token, cached schema | Decode |
+| ---: | ---: | ---: | ---: |
+| 1,145 | 0.08 s | 0.04 s | 138.6 tok/s |
+| 8,156 | 0.31 s | 0.04 s | 135.4 tok/s |
+| 32,123 | 1.22 s | 0.07 s | 125.5 tok/s |
+| 64,138 | 2.81 s | 0.11 s | 114.9 tok/s |
+| 128,106 | 7.10 s | 0.20 s | 99.2 tok/s |
+| 250,128 | 19.72 s | 0.42 s | 77.7 tok/s |
+
+Peak GPU memory stays under 27 GB at 250k tokens. `/v1/sql/batch` on one 8,192-token schema reaches 182 tok/s at `B=8` and 640 tok/s at `B=32`.
 
 ### Shared-Schema Batched Decode (`L_schema = 8,192`, `64` generated tokens per request)
+
+Measured with `cero1 bench` before the CUDA-graph single-request decode: `B=1` is now about 135 tok/s (table above). The batched path (`B >= 2`) is unchanged.
 
 | Mode | GPU Memory | Schema Prime (8k) | Suffix Prefill (`B=32`) | `B=1` Decode | `B=8` Decode | `B=16` Decode | `B=32` Decode | `B=32` End-to-End |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
