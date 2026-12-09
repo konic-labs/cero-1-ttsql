@@ -118,8 +118,17 @@ def _shared_prefix_pass(
     if _HAS_TRITON and q.is_cuda and (D & (D - 1) == 0) and D <= 256 and L_s > 0:
         o_flat = torch.empty((H_kv, M, D), device=q.device, dtype=torch.float32)
         lse_flat = torch.empty((H_kv, M), device=q.device, dtype=torch.float32)
-        block_m = 64 if M >= 32 else 16
-        block_n = 64
+        if D >= 256:
+            # Stay within 96 KB shared memory limit on SM120 / consumer & workstation GPUs
+            block_m = 32 if M >= 32 else 16
+            block_n = 32
+            num_stages = 2
+            num_warps = 4
+        else:
+            block_m = 64 if M >= 32 else 16
+            block_n = 64
+            num_stages = 2
+            num_warps = 4
         grid = ((M + block_m - 1) // block_m, H_kv)
         _shared_prefix_flash_kernel[grid](
             q_grouped,
@@ -147,6 +156,8 @@ def _shared_prefix_pass(
             D=D,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+            num_stages=num_stages,
+            num_warps=num_warps,
         )
     else:
         # Exact batched matmul reference (still shares K_shared/V_shared across all M queries!)
