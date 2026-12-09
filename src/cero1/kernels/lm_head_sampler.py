@@ -137,8 +137,9 @@ def fused_lm_head_sample(
     B = hidden.shape[0]
     V = lm_head_weight.shape[0]
 
-    # Fast fused Triton GEMV+argmax on CUDA for greedy small-batch decode (zero [B, 248320] allocation).
-    if _HAS_TRITON and hidden.is_cuda and temperature <= 0.0 and B <= 8 and lm_head_weight.dtype in (
+    # Fast fused Triton GEMV+argmax on CUDA for B=1 decode (reads W once, zero [1, 248320] allocation).
+    # For B >= 2, chunked cuBLAS GEMM below reads the 248k weight matrix once across all B rows.
+    if _HAS_TRITON and hidden.is_cuda and temperature <= 0.0 and B == 1 and lm_head_weight.dtype in (
         torch.bfloat16,
         torch.float16,
         torch.float32,

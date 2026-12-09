@@ -23,9 +23,9 @@ from cero1.model import CeroQwen35Model
 from cero1.parse import ParsedOutput, parse_output
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are an expert text-to-SQL assistant. Output a short leading /* ... */ analysis comment "
-    "followed by a single executable SELECT or WITH query with no markdown fences. "
-    "If the question cannot be answered from the schema, output only /* ...\nUNANSWERABLE: <reason> */."
+    "You turn questions into SQL. Write one read-only query in the given dialect, using only the given schema. "
+    "Start with a short comment that explains your plan, unless comments are off. "
+    "If the schema cannot answer the question, write only a comment that ends with UNANSWERABLE: and what is missing."
 )
 
 
@@ -53,7 +53,7 @@ def format_schema_prefix(schema_ddl: str, dialect: str = "sqlite", system_prompt
     """Shared cacheable prompt prefix (system + dialect + schema). Identical across all questions on a DB."""
     return (
         f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
-        f"<|im_start|>user\nDialect: {dialect}\nSchema:\n{schema_ddl.strip()}\n"
+        f"<|im_start|>user\nDialect: {dialect}\nSchema:\n{schema_ddl.strip()}\n\n"
     )
 
 
@@ -139,12 +139,14 @@ class CeroEngine:
     def _decode(self, ids: Sequence[int]) -> str:
         return str(self.tokenizer.decode(list(ids), skip_special_tokens=True))
 
-    def _eos_id(self) -> int:
+    def _stop_ids(self) -> set[int]:
+        ids: set[int] = {int(self.model.config.eos_token_id)}
         if hasattr(self.tokenizer, "token_to_id"):
-            tid = self.tokenizer.token_to_id("<|im_end|>")
-            if tid is not None:
-                return int(tid)
-        return int(self.model.config.eos_token_id)
+            for tok in ("<|im_end|>", "<|endoftext|>"):
+                tid = self.tokenizer.token_to_id(tok)
+                if tid is not None:
+                    ids.add(int(tid))
+        return ids
 
     def offload_to_cpu(self) -> None:
         """Move model weights and active primed schema state off GPU VRAM to host RAM."""
@@ -246,7 +248,7 @@ class CeroEngine:
             B = len(suffix_ids_batch)
             if B == 0:
                 return [], 0.0, 0.0
-            stop_id = self._eos_id() if eos_id is None else eos_id
+            stop_ids = self._stop_ids() if eos_id is None else ({int(eos_id)} if eos_id >= 0 else set())
             max_q = max(len(s) for s in suffix_ids_batch)
             max_priv = max_q + gen_cfg.max_new_tokens + 1
 
@@ -319,29 +321,49 @@ class CeroEngine:
                 top_p=gen_cfg.top_p,
             )
 
-            for step in range(gen_cfg.max_new_tokens):
-                tok_list = next_tok.tolist()
-                all_done = True
-                for b_idx, tid in enumerate(tok_list):
-                    if not finished[b_idx]:
-                        if tid == stop_id:
-                            finished[b_idx] = True
-                        else:
-                            generated[b_idx].append(int(tid))
-                            all_done = False
-                if all_done or step + 1 >= gen_cfg.max_new_tokens:
-                    break
-                step_in = next_tok.unsqueeze(1)  # [B, 1]
-                h_step = self.model.forward_hidden(step_in, cache)
-                next_tok = fused_lm_head_sample(
-                    h_step[:, -1, :],
-                    self.model.lm_head_weight,
-                    temperature=gen_cfg.temperature,
-                    top_k=gen_cfg.top_k,
-                    top_p=gen_cfg.top_p,
-                )
-
-            decode_ms = (time.perf_counter() - t_dec) * 1000.0
+            if not stop_ids:
+                # Zero host-sync decode loop (used in fixed-length benchmarks / eos_id=-1).
+                tok_buf = torch.empty((B, gen_cfg.max_new_tokens), dtype=torch.long, device=self.target_device)
+                for step in range(gen_cfg.max_new_tokens):
+                    tok_buf[:, step] = next_tok
+                    if step + 1 >= gen_cfg.max_new_tokens:
+                        break
+                    step_in = next_tok.unsqueeze(1)
+                    h_step = self.model.forward_hidden(step_in, cache)
+                    next_tok = fused_lm_head_sample(
+                        h_step[:, -1, :],
+                        self.model.lm_head_weight,
+                        temperature=gen_cfg.temperature,
+                        top_k=gen_cfg.top_k,
+                        top_p=gen_cfg.top_p,
+                    )
+                if self.target_device.type == "cuda":
+                    torch.cuda.synchronize()
+                decode_ms = (time.perf_counter() - t_dec) * 1000.0
+                generated = tok_buf.tolist()
+            else:
+                for step in range(gen_cfg.max_new_tokens):
+                    tok_list = next_tok.tolist()
+                    all_done = True
+                    for b_idx, tid in enumerate(tok_list):
+                        if not finished[b_idx]:
+                            if tid in stop_ids:
+                                finished[b_idx] = True
+                            else:
+                                generated[b_idx].append(int(tid))
+                                all_done = False
+                    if all_done or step + 1 >= gen_cfg.max_new_tokens:
+                        break
+                    step_in = next_tok.unsqueeze(1)  # [B, 1]
+                    h_step = self.model.forward_hidden(step_in, cache)
+                    next_tok = fused_lm_head_sample(
+                        h_step[:, -1, :],
+                        self.model.lm_head_weight,
+                        temperature=gen_cfg.temperature,
+                        top_k=gen_cfg.top_k,
+                        top_p=gen_cfg.top_p,
+                    )
+                decode_ms = (time.perf_counter() - t_dec) * 1000.0
             self._last_used = time.monotonic()
             return generated, prefill_ms, decode_ms
 

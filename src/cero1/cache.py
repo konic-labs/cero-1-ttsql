@@ -209,4 +209,7 @@ def compute_model_fingerprint(model_dir: str | Path) -> str:
     cfg = p / "config.json"
     if cfg.is_file():
         h.update(cfg.read_bytes())
+    for sf in sorted(p.glob("*.safetensors")):
+        st = sf.stat()
+        h.update(f"{sf.name}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
     return h.hexdigest()[:12]

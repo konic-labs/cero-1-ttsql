@@ -57,6 +57,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_bench.add_argument("--question-tokens", type=int, default=32)
     p_bench.add_argument("--batch-size", type=int, default=16)
     p_bench.add_argument("--gen-tokens", type=int, default=64)
+    p_bench.add_argument("--disk-cache", action="store_true", help="Benchmark cold disk save vs warm disk cache load")
+    p_bench.add_argument("--offload", action="store_true", help="Benchmark idle GPU->CPU offload and reload latency")
 
     args = parser.parse_args(argv)
     engine = CeroEngine.from_pretrained(
@@ -134,21 +136,47 @@ def main(argv: Sequence[str] | None = None) -> int:
                 torch.cuda.synchronize()
             total_gen = sum(len(g) for g in gen_ids)
             total_s = time.perf_counter() - t0
-            print(
-                json.dumps(
-                    {
-                        "schema_tokens": args.schema_tokens,
-                        "batch_size": args.batch_size,
-                        "gen_tokens_per_req": args.gen_tokens,
-                        "prime_ms": round(prime_ms, 2),
-                        "suffix_prefill_ms": round(suf_ms, 2),
-                        "decode_ms": round(dec_ms, 2),
-                        "decode_tok_s": round(total_gen / max(dec_ms / 1000.0, 1e-6), 1),
-                        "end_to_end_tok_s": round(total_gen / max(total_s, 1e-6), 1),
-                    },
-                    indent=2,
-                )
-            )
+            report = {
+                "quant": args.quant,
+                "schema_tokens": args.schema_tokens,
+                "batch_size": args.batch_size,
+                "gen_tokens_per_req": args.gen_tokens,
+                "prime_ms": round(prime_ms, 2),
+                "suffix_prefill_ms": round(suf_ms, 2),
+                "decode_ms": round(dec_ms, 2),
+                "decode_tok_s": round(total_gen / max(dec_ms / 1000.0, 1e-6), 1),
+                "end_to_end_tok_s": round(total_gen / max(total_s, 1e-6), 1),
+            }
+            if torch.cuda.is_available():
+                report["gpu_mem_alloc_mb"] = round(torch.cuda.memory_allocated() / 1e6, 1)
+                report["gpu_mem_peak_mb"] = round(torch.cuda.max_memory_allocated() / 1e6, 1)
+            if args.disk_cache:
+                import tempfile
+                with tempfile.TemporaryDirectory() as td:
+                    engine.cache_dir = Path(td)
+                    engine._active_schema_hash = None
+                    engine._active_primed = None
+                    _, hit1, cold_ms = engine.prime_schema_ids(prefix_ids, use_disk_cache=True)
+                    engine._active_schema_hash = None
+                    engine._active_primed = None
+                    _, hit2, warm_ms = engine.prime_schema_ids(prefix_ids, use_disk_cache=True)
+                    report["disk_cache_cold_ms"] = round(cold_ms, 2)
+                    report["disk_cache_warm_ms"] = round(warm_ms, 2)
+                    report["disk_cache_warm_hit"] = bool(hit2)
+            if args.offload and torch.cuda.is_available():
+                t_off = time.perf_counter()
+                engine.offload_to_cpu()
+                torch.cuda.synchronize()
+                off_ms = (time.perf_counter() - t_off) * 1000.0
+                mem_off_mb = round(torch.cuda.memory_allocated() / 1e6, 1)
+                t_rel = time.perf_counter()
+                engine.ensure_loaded()
+                torch.cuda.synchronize()
+                rel_ms = (time.perf_counter() - t_rel) * 1000.0
+                report["offload_ms"] = round(off_ms, 2)
+                report["offload_gpu_mem_mb"] = mem_off_mb
+                report["reload_ms"] = round(rel_ms, 2)
+            print(json.dumps(report, indent=2))
     finally:
         engine.close()
     return 0

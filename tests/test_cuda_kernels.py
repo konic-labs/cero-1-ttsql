@@ -139,3 +139,60 @@ def test_triton_hydragen_splitk_small_batch_long_schema_cuda() -> None:
 
     assert (o_splitk.float() - o_ref.float()).abs().max().item() < 2e-2
     assert (o_splitk.float() - o_single.float()).abs().max().item() < 2e-2
+
+
+def test_triton_w8a16_int8_linear_cuda() -> None:
+    from cero1.kernels.int8_linear import int8_weight_only_linear
+    from cero1.model import StockInt8Linear
+
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    for M, K, N in ((1, 2560, 9216), (4, 2560, 10240), (64, 9216, 2560)):
+        lin = torch.nn.Linear(K, N, bias=False).to(dtype=torch.bfloat16)
+        qmod = StockInt8Linear.from_linear(lin).to(device)
+        x = torch.randn(M, K, device=device, dtype=torch.bfloat16)
+        got = int8_weight_only_linear(x, qmod.qweight, qmod.scale)
+        w_ref = qmod.qweight.float() * qmod.scale.float()
+        ref = F.linear(x.float(), w_ref).to(torch.bfloat16)
+        rel = (got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+        assert rel.item() < 1e-2, f"W8A16 mismatch for M={M},K={K},N={N}: rel={rel.item()}"
+
+
+def test_triton_rmsnorm_gated_and_conv1d_silu_decode_cuda() -> None:
+    from cero1.kernels.fused_ops import conv1d_silu_decode_step, rmsnorm_gated
+
+    torch.manual_seed(19)
+    device = torch.device("cuda")
+    x = torch.randn(16 * 32, 128, device=device, dtype=torch.bfloat16)
+    g = torch.randn(16 * 32, 128, device=device, dtype=torch.bfloat16)
+    w = torch.randn(128, device=device, dtype=torch.bfloat16)
+    got = rmsnorm_gated(x, g, w, 1e-6)
+    xf = x.float()
+    ref = ((w.float() * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6))) * F.silu(g.float())).bfloat16()
+    assert (got.float() - ref.float()).abs().max().item() < 3e-2
+
+    B, C, K = 8, 8192, 4
+    xc = torch.randn(B, C, device=device, dtype=torch.bfloat16)
+    st_tri = torch.randn(B, C, K - 1, device=device, dtype=torch.bfloat16)
+    st_ref = st_tri.clone()
+    cw = torch.randn(C, 1, K, device=device, dtype=torch.bfloat16)
+
+    out_tri = conv1d_silu_decode_step(xc, st_tri, cw)
+    cat = torch.cat([st_ref, xc.unsqueeze(-1)], dim=-1)
+    st_ref.copy_(cat[:, :, -(K - 1) :])
+    out_ref = F.silu((cat.float() * cw.squeeze(1).float().unsqueeze(0)).sum(dim=-1)).bfloat16()
+
+    assert (out_tri.float() - out_ref.float()).abs().max().item() < 3e-2
+    assert torch.equal(st_tri, st_ref)
+
+
+def test_triton_lm_head_b1_and_b4_greedy_parity_cuda() -> None:
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    D, V = 2560, 248320
+    w = torch.randn(V, D, device=device, dtype=torch.bfloat16) * 0.02
+    for B in (1, 4):
+        h = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        got = fused_lm_head_sample(h, w, temperature=0.0)
+        ref = F.linear(h.float(), w.float()).argmax(dim=-1)
+        assert torch.equal(got, ref), f"LM head mismatch for B={B}"

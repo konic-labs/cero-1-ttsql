@@ -1,4 +1,4 @@
-"""Fused zero-centered RMSNorm, residual+RMSNorm, gated RMSNorm, and SwiGLU kernels."""
+"""Fused zero-centered RMSNorm, residual+RMSNorm, gated RMSNorm, SwiGLU, and decode conv1d+SiLU."""
 
 from __future__ import annotations
 
@@ -62,6 +62,29 @@ if _HAS_TRITON:
         tl.store(Y_ptr + row * stride + cols, y, mask=mask)
 
     @triton.jit
+    def _rmsnorm_gated_kernel(
+        X_ptr,
+        G_ptr,
+        W_ptr,
+        Y_ptr,
+        stride_x: tl.constexpr,
+        N: tl.constexpr,
+        eps: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_N)
+        mask = cols < N
+        x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(G_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        var = tl.sum(x * x, axis=0) / N
+        rstd = tl.rsqrt(var + eps)
+        silu_g = g * tl.sigmoid(g)
+        y = (x * rstd * w) * silu_g
+        tl.store(Y_ptr + row * stride_x + cols, y, mask=mask)
+
+    @triton.jit
     def _fused_swiglu_kernel(
         G_ptr,
         U_ptr,
@@ -76,6 +99,49 @@ if _HAS_TRITON:
         u = tl.load(U_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         out = (g * tl.sigmoid(g)) * u
         tl.store(O_ptr + offs, out, mask=mask)
+
+    @triton.jit
+    def _conv1d_silu_decode_k4_kernel(
+        X_ptr,       # [B, C]
+        State_ptr,   # [B, C, 3] mutated in-place
+        W_ptr,       # [C, 4]
+        Out_ptr,     # [B, C]
+        stride_xb,
+        stride_sb,
+        stride_sc,
+        stride_sk,
+        stride_wc,
+        stride_wk,
+        stride_ob,
+        C,
+        BLOCK_C: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        s_base = State_ptr + b * stride_sb + offs_c * stride_sc
+        s0 = tl.load(s_base + 0 * stride_sk, mask=mask_c, other=0.0).to(tl.float32)
+        s1 = tl.load(s_base + 1 * stride_sk, mask=mask_c, other=0.0).to(tl.float32)
+        s2 = tl.load(s_base + 2 * stride_sk, mask=mask_c, other=0.0).to(tl.float32)
+        x_val = tl.load(X_ptr + b * stride_xb + offs_c, mask=mask_c, other=0.0)
+        x_f = x_val.to(tl.float32)
+
+        # Shift causal conv window in-place: [s0, s1, s2] -> [s1, s2, x_val]
+        tl.store(s_base + 0 * stride_sk, s1, mask=mask_c)
+        tl.store(s_base + 1 * stride_sk, s2, mask=mask_c)
+        tl.store(s_base + 2 * stride_sk, x_val, mask=mask_c)
+
+        w_base = W_ptr + offs_c * stride_wc
+        w0 = tl.load(w_base + 0 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+        w1 = tl.load(w_base + 1 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+        w2 = tl.load(w_base + 2 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+        w3 = tl.load(w_base + 3 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+
+        acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x_f
+        out = acc * tl.sigmoid(acc)
+        tl.store(Out_ptr + b * stride_ob + offs_c, out, mask=mask_c)
 
 
 def rmsnorm_zero_centered(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -124,7 +190,19 @@ def rmsnorm_gated(
     weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Qwen3.5 GDN output norm: RMSNorm(x) * weight * silu(gate)."""
+    """Qwen3.5 GDN output norm: RMSNorm(x) * weight * silu(gate) in a single fused kernel on CUDA."""
+    if _HAS_TRITON and x.is_cuda and x.shape[-1] <= 4096:
+        orig_shape = x.shape
+        x2d = x.contiguous().view(-1, orig_shape[-1])
+        g2d = gate.contiguous().view(-1, orig_shape[-1])
+        out = torch.empty_like(x2d)
+        n = orig_shape[-1]
+        block_n = triton.next_power_of_2(n)
+        _rmsnorm_gated_kernel[(x2d.shape[0],)](
+            x2d, g2d, weight.contiguous(), out, n, n, eps, BLOCK_N=block_n
+        )
+        return out.view(orig_shape)
+
     in_dtype = x.dtype
     xf = x.float()
     normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -144,3 +222,52 @@ def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         _fused_swiglu_kernel[grid](g, u, out, n, BLOCK=block)
         return out
     return (F.silu(gate.float()) * up.float()).to(gate.dtype)
+
+
+def conv1d_silu_decode_step(
+    x_bc: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Single-token causal depthwise conv1d + SiLU updating `conv_state` [B, C, K-1] in-place.
+
+    Args:
+      x_bc: `[B, C]` single-token input
+      conv_state: `[B, C, K-1]` causal state (mutated in-place)
+      weight: `[C, 1, K]` depthwise conv1d weight
+    Returns:
+      `[B, C]` output after depthwise conv1d + SiLU.
+    """
+    B, C = x_bc.shape
+    K = weight.shape[-1]
+    if _HAS_TRITON and x_bc.is_cuda and K == 4 and conv_state.shape[-1] == 3:
+        xc = x_bc.contiguous()
+        w2 = weight[:, 0, :].contiguous()
+        out = torch.empty_like(xc)
+        block_c = 256
+        grid = (B, (C + block_c - 1) // block_c)
+        _conv1d_silu_decode_k4_kernel[grid](
+            xc,
+            conv_state,
+            w2,
+            out,
+            xc.stride(0),
+            conv_state.stride(0),
+            conv_state.stride(1),
+            conv_state.stride(2),
+            w2.stride(0),
+            w2.stride(1),
+            out.stride(0),
+            C,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        return out
+
+    # Exact PyTorch fallback (CPU or K != 4)
+    k_minus_1 = K - 1
+    cat = torch.cat([conv_state, x_bc.unsqueeze(-1)], dim=-1)  # [B, C, K]
+    conv_state.copy_(cat[:, :, -k_minus_1:])
+    w = weight.squeeze(1)  # [C, K]
+    acc = (cat.float() * w.float().unsqueeze(0)).sum(dim=-1)
+    return F.silu(acc).to(x_bc.dtype)

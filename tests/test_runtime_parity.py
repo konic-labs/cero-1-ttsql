@@ -264,3 +264,69 @@ def test_splitk_lse_merge_exact_parity() -> None:
     o_got, lse_got = merge_split_lse(torch.stack(o_parts, dim=1), torch.stack(lse_parts, dim=1))
     assert (o_got - o_ref).abs().max().item() < 1e-5
     assert (lse_got - lse_ref).abs().max().item() < 1e-5
+
+
+@torch.no_grad()
+def test_fuse_projections_exact_parity_and_int8() -> None:
+    _, cero_unfused = _make_paired_models(seed=21)
+    _, cero_fused = _make_paired_models(seed=21)
+    cero_fused.fuse_projections()
+
+    ids = torch.randint(5, 250, (2, 12), dtype=torch.long)
+    c_u = HybridDecodeCache(cero_unfused.config, 2, 20, torch.device("cpu"), torch.float32)
+    c_f = HybridDecodeCache(cero_fused.config, 2, 20, torch.device("cpu"), torch.float32)
+
+    h_u = cero_unfused.forward_hidden(ids[:, :8], c_u)
+    h_f = cero_fused.forward_hidden(ids[:, :8], c_f)
+    assert (h_u - h_f).abs().max().item() < 1e-5
+
+    for t in range(8, 12):
+        du = cero_unfused.forward_hidden(ids[:, t : t + 1], c_u)
+        df = cero_fused.forward_hidden(ids[:, t : t + 1], c_f)
+        assert (du - df).abs().max().item() < 1e-5
+
+    cero_fused.quantize_int8_stock()
+    assert isinstance(cero_fused.layers[0].mlp.gate_up_proj, StockInt8Linear)
+    assert isinstance(cero_fused.layers[0].mixer.in_proj_all, StockInt8Linear)
+    assert isinstance(cero_fused.layers[3].mixer.qkv_proj, StockInt8Linear)
+
+    c_q = HybridDecodeCache(cero_fused.config, 2, 20, torch.device("cpu"), torch.float32)
+    h_q = cero_fused.forward_hidden(ids[:, :8], c_q)
+    cos = F.cosine_similarity(h_u.flatten(), h_q.flatten(), dim=0).item()
+    assert cos > 0.99
+
+
+@torch.no_grad()
+def test_conv1d_silu_decode_step_exact_parity() -> None:
+    from cero1.kernels.fused_ops import conv1d_silu_decode_step
+
+    torch.manual_seed(33)
+    B, C, S, K = 3, 64, 7, 4
+    x = torch.randn(B, C, S)
+    w = torch.randn(C, 1, K)
+    init_state = torch.randn(B, C, K - 1)
+
+    # Multi-token reference
+    cat = torch.cat([init_state, x], dim=-1)
+    ref_out = F.silu(F.conv1d(cat, w, padding=0, groups=C))
+    ref_state = cat[:, :, -(K - 1) :]
+
+    # Step-by-step decode
+    state = init_state.clone()
+    outs = [conv1d_silu_decode_step(x[:, :, t], state, w) for t in range(S)]
+    got_out = torch.stack(outs, dim=-1)
+
+    assert (got_out - ref_out).abs().max().item() < 1e-5
+    assert (state - ref_state).abs().max().item() < 1e-6
+
+
+def test_model_fingerprint_invalidates_on_weight_change(tmp_path: Path) -> None:
+    from cero1.cache import compute_model_fingerprint
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    sf = tmp_path / "model.safetensors"
+    sf.write_bytes(b"1234")
+    fp1 = compute_model_fingerprint(tmp_path)
+    sf.write_bytes(b"12345678")
+    fp2 = compute_model_fingerprint(tmp_path)
+    assert fp1 != fp2
