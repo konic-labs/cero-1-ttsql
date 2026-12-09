@@ -15,21 +15,26 @@ No vLLM, SGLang, or compiled C++ wheel required.
 
 ## Quickstart
 
+The weights are on Hugging Face as [`konic-labs/cero-1-ttsql`](https://huggingface.co/konic-labs/cero-1-ttsql). `--model` takes that repo id (downloaded once into the Hugging Face cache) or a local directory.
+
 ```bash
+git clone https://github.com/konic-labs/cero-1-ttsql && cd cero-1-ttsql
 pip install -e .
 
-# Prime a schema into a disk cache (the disk cache is used only when --cache-dir is set)
-cero1 prime --model /path/to/cero-1 --cache-dir ~/.cache/cero1 --schema schema.sql --dialect sqlite
+# Start the HTTP server (OpenAI /v1/chat/completions + /v1/sql)
+cero1 serve --model konic-labs/cero-1-ttsql --port 8080 --served-model-name cero-1-ttsql-4b --idle-unload-s 300
 
 # Answer a single question (`ask` and `query` are aliases)
-cero1 ask --model /path/to/cero-1 --schema schema.sql --question "Top 5 customers by revenue"
+cero1 ask --model konic-labs/cero-1-ttsql --schema schema.sql --question "Top 5 customers by revenue"
 
-# Start the HTTP server (OpenAI /v1/chat/completions + /v1/sql)
-cero1 serve --model /path/to/cero-1 --port 8080 --served-model-name cero-1-ttsql-4b --idle-unload-s 300
+# Prime a schema into a disk cache (the disk cache is used only when --cache-dir is set)
+cero1 prime --model konic-labs/cero-1-ttsql --cache-dir ~/.cache/cero1 --schema schema.sql --dialect sqlite
 
 # Benchmark shared-schema batched throughput (BF16 or fused W8A16 INT8)
-cero1 bench --model /path/to/cero-1 --schema-tokens 8192 --batch-size 32 --gen-tokens 64 --quant none --disk-cache --offload
+cero1 bench --model konic-labs/cero-1-ttsql --schema-tokens 8192 --batch-size 32 --gen-tokens 64 --quant none --disk-cache --offload
 ```
+
+The server decodes greedily and with thinking off unless a request says otherwise; the model was trained that way and sampling lowers accuracy.
 
 ## Verified Benchmarks (NVIDIA RTX PRO 6000 Blackwell 96 GB)
 
