@@ -51,10 +51,10 @@ Any OpenAI client works too: point it at `http://localhost:8080/v1` and use the 
 
 ## The model
 
-On 887 held-out questions over databases it never saw, Cero-1-ttSQL scores 74.5%, ahead of the 35B model that taught it (69.8%). It also knows when to say no: 97% of the questions the schema cannot answer get a right refusal.
+On 887 held-out questions over databases it never saw, Cero-1-ttSQL scores 74.5%, ahead of Qwen4-35B-A3B, the 35B model that taught it (69.8%). It also knows when to say no: 97% of the questions the schema cannot answer get a right refusal.
 
 <p align="center">
-  <img src="docs/assets/cero-1-ttsql-accuracy.png" alt="Execution accuracy. Held-out test, 887 questions: Cero-1-ttSQL 4B 74.5, its 35B teacher 69.8, its 4B base 53.0. Questions the schema cannot answer, 169: Cero-1-ttSQL 97.0, teacher 69.8, base 55.0." width="100%">
+  <img src="docs/assets/cero-1-ttsql-accuracy.png" alt="Execution accuracy. Konic held-out test, 887 questions on databases Cero-1-ttSQL never saw: Cero-1-ttSQL 4B 74.5, Qwen4-35B-A3B (its teacher) 69.8, its 4B base 53.0. Questions the schema cannot answer, 169 of the 887: Cero-1-ttSQL 97.0, Qwen4-35B-A3B 69.8, base 55.0. Same prompt for all three, thinking off; Qwen4-35B-A3B ran as its FP8 build." width="100%">
 </p>
 
 Benchmarks, prompt format and training are on the [model card](https://huggingface.co/konic-labs/cero-1-ttsql).
