@@ -36,7 +36,11 @@ def _resolve_model(spec: str) -> str:
 
 def _read_schema(schema_arg: str) -> str:
     p = Path(schema_arg)
-    return p.read_text(encoding="utf-8") if p.is_file() else schema_arg
+    try:
+        is_file = p.is_file()
+    except OSError:  # too long to be a path, so it is the schema text itself
+        is_file = False
+    return p.read_text(encoding="utf-8") if is_file else schema_arg
 
 
 def main(argv: Sequence[str] | None = None) -> int:
