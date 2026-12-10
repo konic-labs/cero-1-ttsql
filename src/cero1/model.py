@@ -31,7 +31,6 @@ from cero1.kernels.int8_linear import int8_weight_only_linear
 from cero1.kernels.shared_prefix_attn import shared_prefix_attention
 
 
-
 _SLOW_PREFILL_WARNED = False
 
 
@@ -48,6 +47,7 @@ def _warn_slow_prefill(err: Exception) -> None:
             file=sys.stderr,
             flush=True,
         )
+
 
 class StockInt8Linear(nn.Module):
     """Plain per-channel symmetric INT8 weight-only linear layer (stock 8-bit mode)."""
@@ -228,7 +228,9 @@ class GatedDeltaNetLayer(nn.Module):
                     )
                 core_out = torch.cat(outs, dim=1)
 
-        normed = rmsnorm_gated(core_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim), self.norm_weight, self.eps)
+        normed = rmsnorm_gated(
+            core_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim), self.norm_weight, self.eps
+        )
         return self.out_proj(normed.view(B, S, self.value_dim))
 
 
@@ -297,11 +299,7 @@ class GatedAttentionLayer(nn.Module):
         k_shared = cache.shared_k.get(self.layer_idx)
         v_shared = cache.shared_v.get(self.layer_idx)
 
-        priv_mask = (
-            cache.priv_valid_mask[:, : k_priv.shape[2]]
-            if cache.priv_valid_mask is not None
-            else None
-        )
+        priv_mask = cache.priv_valid_mask[:, : k_priv.shape[2]] if cache.priv_valid_mask is not None else None
         attn_out = shared_prefix_attention(
             q,
             k_shared,
@@ -406,9 +404,7 @@ class CeroQwen35Model(nn.Module):
             chunks = []
             for s0 in range(0, S, prefill_chunk):
                 s1 = min(S, s0 + prefill_chunk)
-                h_c = self.forward_hidden(
-                    input_ids[:, s0:s1], cache, prefill_chunk=prefill_chunk, last_only=False
-                )
+                h_c = self.forward_hidden(input_ids[:, s0:s1], cache, prefill_chunk=prefill_chunk, last_only=False)
                 if last_only:
                     if s1 == S:
                         return h_c[:, -1:, :]
@@ -416,10 +412,14 @@ class CeroQwen35Model(nn.Module):
                     chunks.append(h_c)
             return torch.cat(chunks, dim=1)
         if cache.pos_offsets is not None:
-            pos_ids = cache.pos_offsets.unsqueeze(1) + torch.arange(S, device=input_ids.device, dtype=torch.long).unsqueeze(0)
+            pos_ids = cache.pos_offsets.unsqueeze(1) + torch.arange(
+                S, device=input_ids.device, dtype=torch.long
+            ).unsqueeze(0)
         else:
             start_pos = cache.seq_len
-            pos_ids = (torch.arange(S, device=input_ids.device, dtype=torch.long) + start_pos).unsqueeze(0).expand(B, -1)
+            pos_ids = (
+                (torch.arange(S, device=input_ids.device, dtype=torch.long) + start_pos).unsqueeze(0).expand(B, -1)
+            )
 
         if cache.priv_valid_mask is not None:
             cache.priv_valid_mask[:, cache.priv_len : cache.priv_len + S] = True
@@ -441,19 +441,25 @@ class CeroQwen35Model(nn.Module):
         """Apply stock per-channel INT8 weight-only quantization to all linear layers."""
         for layer in self.layers:
             if isinstance(layer.mixer, GatedDeltaNetLayer):
-                names = ("in_proj_all", "out_proj") if layer.mixer.in_proj_all is not None else (
-                    "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"
+                names = (
+                    ("in_proj_all", "out_proj")
+                    if layer.mixer.in_proj_all is not None
+                    else ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
                 )
                 for name in names:
                     setattr(layer.mixer, name, StockInt8Linear.from_linear(getattr(layer.mixer, name)))
             else:
-                names = ("qkv_proj", "o_proj") if layer.mixer.qkv_proj is not None else (
-                    "q_proj", "k_proj", "v_proj", "o_proj"
+                names = (
+                    ("qkv_proj", "o_proj")
+                    if layer.mixer.qkv_proj is not None
+                    else ("q_proj", "k_proj", "v_proj", "o_proj")
                 )
                 for name in names:
                     setattr(layer.mixer, name, StockInt8Linear.from_linear(getattr(layer.mixer, name)))
-            mlp_names = ("gate_up_proj", "down_proj") if layer.mlp.gate_up_proj is not None else (
-                "gate_proj", "up_proj", "down_proj"
+            mlp_names = (
+                ("gate_up_proj", "down_proj")
+                if layer.mlp.gate_up_proj is not None
+                else ("gate_proj", "up_proj", "down_proj")
             )
             for name in mlp_names:
                 setattr(layer.mlp, name, StockInt8Linear.from_linear(getattr(layer.mlp, name)))

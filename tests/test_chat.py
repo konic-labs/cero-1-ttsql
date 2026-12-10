@@ -11,17 +11,49 @@ from cero1.chat import ContentStreamer, load_chat_template, normalize_messages, 
 MODEL = os.environ.get("CERO1_MODEL_DIR", "")
 
 TOOLS = [
-    {"type": "function", "function": {"name": "bash", "description": "Run a shell command", "parameters": {
-        "type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["command"]}}},
-    {"type": "function", "function": {"name": "edit", "description": "Edit a file", "parameters": {
-        "type": "object", "properties": {"path": {"type": "string"}, "edits": {"type": "array"}}, "required": ["path", "edits"]}}},
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}},
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Edit a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "edits": {"type": "array"}},
+                "required": ["path", "edits"],
+            },
+        },
+    },
 ]
 
 AGENT_MESSAGES = [
     {"role": "system", "content": "You are a coding assistant. <ünlü ğ> & stuff"},
     {"role": "user", "content": [{"type": "text", "text": "Count the orders in shop.db"}]},
-    {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
-        "name": "bash", "arguments": json.dumps({"command": "sqlite3 shop.db 'select count(*) from orders'"})}}]},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": json.dumps({"command": "sqlite3 shop.db 'select count(*) from orders'"}),
+                },
+            }
+        ],
+    },
     {"role": "tool", "tool_call_id": "call_1", "content": "42"},
 ]
 
@@ -34,8 +66,13 @@ def test_render_matches_transformers(case):
     tok = AutoTokenizer.from_pretrained(MODEL)
     tpl = load_chat_template(MODEL)
     if case == "sql":
-        msgs, tools = [{"role": "system", "content": "You turn questions into SQL."},
-                       {"role": "user", "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t (a INT);\n\nQuestion: How many?"}], None
+        msgs, tools = (
+            [
+                {"role": "system", "content": "You turn questions into SQL."},
+                {"role": "user", "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t (a INT);\n\nQuestion: How many?"},
+            ],
+            None,
+        )
     else:
         msgs, tools = AGENT_MESSAGES, TOOLS
     norm = normalize_messages(msgs)
@@ -45,10 +82,12 @@ def test_render_matches_transformers(case):
 
 
 def test_parse_tool_calls_typed():
-    raw = ("I will check.\n\n<tool_call>\n<function=bash>\n<parameter=command>\nsqlite3 shop.db \"select 1\"\n</parameter>\n"
-           "<parameter=timeout>\n30\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=edit>\n"
-           "<parameter=path>\na.sql\n</parameter>\n<parameter=edits>\n[{\"oldText\": \"x\", \"newText\": \"y\"}]\n</parameter>\n"
-           "</function>\n</tool_call>")
+    raw = (
+        'I will check.\n\n<tool_call>\n<function=bash>\n<parameter=command>\nsqlite3 shop.db "select 1"\n</parameter>\n'
+        "<parameter=timeout>\n30\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=edit>\n"
+        '<parameter=path>\na.sql\n</parameter>\n<parameter=edits>\n[{"oldText": "x", "newText": "y"}]\n</parameter>\n'
+        "</function>\n</tool_call>"
+    )
     content, calls = parse_tool_calls(raw, TOOLS)
     assert content.strip() == "I will check."
     assert [c["function"]["name"] for c in calls] == ["bash", "edit"]

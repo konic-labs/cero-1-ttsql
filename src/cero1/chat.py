@@ -48,7 +48,9 @@ def _compile(template: str):
     def raise_exception(message: str) -> None:
         raise ValueError(message)
 
-    def tojson(x: Any, ensure_ascii: bool = False, indent: int | None = None, separators=None, sort_keys: bool = False) -> str:
+    def tojson(
+        x: Any, ensure_ascii: bool = False, indent: int | None = None, separators=None, sort_keys: bool = False
+    ) -> str:
         return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols])
@@ -60,8 +62,13 @@ def _compile(template: str):
 _COMPILED: dict[int, Any] = {}
 
 
-def render_chat(template: str, messages: Sequence[dict[str, Any]], *, tools: Sequence[dict[str, Any]] | None = None,
-                enable_thinking: bool = False) -> str:
+def render_chat(
+    template: str,
+    messages: Sequence[dict[str, Any]],
+    *,
+    tools: Sequence[dict[str, Any]] | None = None,
+    enable_thinking: bool = False,
+) -> str:
     key = hash(template)
     if key not in _COMPILED:
         _COMPILED[key] = _compile(template)
@@ -170,11 +177,13 @@ def parse_tool_calls(text: str, tools: Sequence[dict[str, Any]] | None) -> tuple
             name = name.strip()
             props = schemas.get(name, {})
             args = {p.strip(): _convert(v, props.get(p.strip())) for p, v in _PARAM_RE.findall(body)}
-            calls.append({
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
-            })
+            calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:24]}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }
+            )
     return content, calls
 
 
@@ -200,13 +209,13 @@ class ContentStreamer:
             cut -= 1
         if cut <= self.emitted:
             return ""
-        delta = text[self.emitted:cut]
+        delta = text[self.emitted : cut]
         self.emitted = cut
         return delta
 
     def finish(self, text: str, has_calls: bool) -> str:
         start = tool_start(text)
         content = text[:start] if start >= 0 else text
-        rest = content[self.emitted:] if len(content) > self.emitted else ""
+        rest = content[self.emitted :] if len(content) > self.emitted else ""
         self.emitted = max(self.emitted, len(content))
         return rest.rstrip() if has_calls else rest

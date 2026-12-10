@@ -181,7 +181,9 @@ def test_stock_int8_quantization_and_offload(tmp_path: Path) -> None:
     assert cero_i8.layers[0].mlp.gate_proj.qweight.dtype == torch.int8
 
     ids = torch.randint(5, 200, (1, 12))
-    h_ref = cero_fp32.forward_hidden(ids, HybridDecodeCache(cero_fp32.config, 1, 16, torch.device("cpu"), torch.float32))
+    h_ref = cero_fp32.forward_hidden(
+        ids, HybridDecodeCache(cero_fp32.config, 1, 16, torch.device("cpu"), torch.float32)
+    )
     h_q = cero_i8.forward_hidden(ids, HybridDecodeCache(cero_i8.config, 1, 16, torch.device("cpu"), torch.float32))
     cos = F.cosine_similarity(h_ref.flatten(), h_q.flatten(), dim=0).item()
     assert cos > 0.99, f"INT8 cosine similarity too low: {cos}"
@@ -240,7 +242,7 @@ def test_splitk_lse_merge_exact_parity() -> None:
     q = torch.randn(H_kv, M, D)
     k = torch.randn(H_kv, L_s, D)
     v = torch.randn(H_kv, L_s, D)
-    scale = D ** -0.5
+    scale = D**-0.5
 
     # Full exact reference
     scores = torch.matmul(q, k.transpose(-2, -1)) * scale
@@ -337,7 +339,10 @@ def test_openai_chat_completions_endpoint_and_prefix_split(tmp_path: Path) -> No
 
     msgs = [
         {"role": "system", "content": "You turn questions into SQL."},
-        {"role": "user", "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t(a INT);\n\nComments: on\nQuestion: Count rows."},
+        {
+            "role": "user",
+            "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t(a INT);\n\nComments: on\nQuestion: Count rows.",
+        },
     ]
     full = format_chat_messages(msgs, enable_thinking=False)
     pfx, sfx = split_cacheable_chat_prefix(full)
@@ -358,7 +363,9 @@ def test_openai_chat_completions_endpoint_and_prefix_split(tmp_path: Path) -> No
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
-            data=json.dumps({"model": "cero1", "messages": msgs, "max_tokens": 4, "temperature": 0.0, "n": 2}).encode("utf-8"),
+            data=json.dumps({"model": "cero1", "messages": msgs, "max_tokens": 4, "temperature": 0.0, "n": 2}).encode(
+                "utf-8"
+            ),
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -369,7 +376,13 @@ def test_openai_chat_completions_endpoint_and_prefix_split(tmp_path: Path) -> No
             assert body["cero1_meta"]["cache_hit"] is False
 
         # Second question on identical schema must hit the primed cache!
-        msgs2 = [msgs[0], {"role": "user", "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t(a INT);\n\nComments: on\nQuestion: Sum a."}]
+        msgs2 = [
+            msgs[0],
+            {
+                "role": "user",
+                "content": "Dialect: sqlite\nSchema:\nCREATE TABLE t(a INT);\n\nComments: on\nQuestion: Sum a.",
+            },
+        ]
         req2 = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
             data=json.dumps({"model": "cero1", "messages": msgs2, "max_tokens": 4, "temperature": 0.0}).encode("utf-8"),
@@ -412,9 +425,9 @@ def test_disk_cache_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     eng_opt2.close()
 
 
-
 @pytest.mark.parametrize(
-    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))]
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))],
 )
 @torch.no_grad()
 def test_ragged_batch_ignores_garbage_in_padding(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -434,7 +447,9 @@ def test_ragged_batch_ignores_garbage_in_padding(device: str, monkeypatch: pytes
                     t.fill_(fill)
 
         monkeypatch.setattr(HybridDecodeCache, "__init__", init)
-        engine = CeroEngine(cero_model, _SimpleTokenizer(), device=device, dtype=dtype, model_fingerprint=f"tiny_{fill}")
+        engine = CeroEngine(
+            cero_model, _SimpleTokenizer(), device=device, dtype=dtype, model_fingerprint=f"tiny_{fill}"
+        )
         primed, _, _ = engine.prime_schema_ids(list(range(20, 40)))
         got, _, _ = engine.generate_from_primed(
             primed, suffixes, gen_cfg=GenerationConfig(max_new_tokens=8, temperature=0.0), eos_id=-1

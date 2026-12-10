@@ -70,7 +70,6 @@ def format_question_suffix(question: str, *, comments: bool = True, evidence: st
     return f"{body}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
-
 def format_chat_messages(messages: Sequence[dict[str, Any]], *, enable_thinking: bool = False) -> str:
     """Format OpenAI-style chat messages using the model's chat template tokens."""
     chunks: list[str] = []
@@ -321,12 +320,7 @@ class CeroEngine:
             max_priv = max_q + gen_cfg.max_new_tokens + 1
 
             t_pre = time.perf_counter()
-            if (
-                B == 1
-                and gen_cfg.temperature <= 0.0
-                and gen_cfg.max_new_tokens > 1
-                and max_q > 0
-            ):
+            if B == 1 and gen_cfg.temperature <= 0.0 and gen_cfg.max_new_tokens > 1 and max_q > 0:
                 runner = self._get_b1_graph_runner()
                 if runner is not None:
                     cache = runner.make_prefill_cache(primed, max_priv)
@@ -565,7 +559,12 @@ class CeroEngine:
 
         sys_idx = full_prompt.find("<|im_end|>\n")
         sys_end = sys_idx + len("<|im_end|>\n")
-        if (tools or len(msgs) > 2) and full_prompt.startswith("<|im_start|>system\n") and sys_idx > 0 and sys_end < len(full_prompt):
+        if (
+            (tools or len(msgs) > 2)
+            and full_prompt.startswith("<|im_start|>system\n")
+            and sys_idx > 0
+            and sys_end < len(full_prompt)
+        ):
             # Agent and multi-turn chats: the system block (prompt and tools) is what every turn shares.
             prefix_str, suffix_str = full_prompt[:sys_end], full_prompt[sys_end:]
             use_disk_cache = False

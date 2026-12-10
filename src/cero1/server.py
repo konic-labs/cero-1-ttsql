@@ -247,11 +247,23 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
                 if rest:
                     send(chunk({"content": rest}))
                 for i, c in enumerate(calls):
-                    send(chunk({"tool_calls": [{"index": i, "id": c["id"], "type": "function", "function": c["function"]}]}))
+                    send(
+                        chunk(
+                            {"tool_calls": [{"index": i, "id": c["id"], "type": "function", "function": c["function"]}]}
+                        )
+                    )
                 send(chunk({}, choice["finish_reason"]))
                 if include_usage:
-                    send({"id": cid, "object": "chat.completion.chunk", "created": created, "model": name,
-                          "choices": [], "usage": resp["usage"]})
+                    send(
+                        {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": name,
+                            "choices": [],
+                            "usage": resp["usage"],
+                        }
+                    )
                 self._log(body, resp, t0)
             if alive:
                 try:

@@ -32,8 +32,7 @@ class Qwen35Config:
     def __post_init__(self) -> None:
         if not self.layer_types:
             types = tuple(
-                "full_attention" if (i + 1) % 4 == 0 else "linear_attention"
-                for i in range(self.num_hidden_layers)
+                "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(self.num_hidden_layers)
             )
             object.__setattr__(self, "layer_types", types)
 
@@ -70,8 +69,7 @@ class Qwen35Config:
         else:
             interval = int(tc.get("full_attention_interval", 4))
             layer_types = tuple(
-                "full_attention" if (i + 1) % interval == 0 else "linear_attention"
-                for i in range(num_layers)
+                "full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(num_layers)
             )
         eos = tc.get("eos_token_id")
         if isinstance(eos, list):

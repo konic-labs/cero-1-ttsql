@@ -48,10 +48,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def _add_common(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--model", required=True, help="Local model directory, or a Hugging Face repo id such as konic-labs/cero-1-ttsql")
+        sp.add_argument(
+            "--model",
+            required=True,
+            help="Local model directory, or a Hugging Face repo id such as konic-labs/cero-1-ttsql",
+        )
         sp.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
         sp.add_argument("--quant", default="none", choices=["none", "int8"])
-        sp.add_argument("--cache-dir", default=None, help="Optional directory for persistent disk schema cache (disabled unless set)")
+        sp.add_argument(
+            "--cache-dir",
+            default=None,
+            help="Optional directory for persistent disk schema cache (disabled unless set)",
+        )
 
     p_prime = sub.add_parser("prime", help="Prime a schema into the disk state cache")
     _add_common(p_prime)
@@ -74,8 +82,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
     p_serve.add_argument("--idle-unload-s", type=float, default=0.0)
-    p_serve.add_argument("--served-model-name", default=None, help="Model id shown by /v1/models (default: weights fingerprint)")
-    p_serve.add_argument("--request-log", default=None, help="Append one JSON line per chat request (prompt tail, raw output, tool calls)")
+    p_serve.add_argument(
+        "--served-model-name", default=None, help="Model id shown by /v1/models (default: weights fingerprint)"
+    )
+    p_serve.add_argument(
+        "--request-log",
+        default=None,
+        help="Append one JSON line per chat request (prompt tail, raw output, tool calls)",
+    )
 
     p_bench = sub.add_parser("bench", help="Benchmark shared-schema prime-and-fork batched decode throughput")
     _add_common(p_bench)
@@ -143,11 +157,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(res.raw_text)
         elif args.cmd == "serve":
             engine.warmup_b1_decode_graph()
-            serve_http(engine, host=args.host, port=args.port, served_model_name=args.served_model_name,
-                       request_log=args.request_log)
+            serve_http(
+                engine,
+                host=args.host,
+                port=args.port,
+                served_model_name=args.served_model_name,
+                request_log=args.request_log,
+            )
         elif args.cmd == "bench":
             prefix_ids = [100 + (i % 500) for i in range(args.schema_tokens)]
-            suffix_batch = [[600 + ((b * 37 + i) % 500) for i in range(args.question_tokens)] for b in range(args.batch_size)]
+            suffix_batch = [
+                [600 + ((b * 37 + i) % 500) for i in range(args.question_tokens)] for b in range(args.batch_size)
+            ]
             primed, _, prime_ms = engine.prime_schema_ids(prefix_ids, use_disk_cache=False)
             # Warmup 1 short run
             engine.generate_from_primed(primed, suffix_batch[:1], gen_cfg=GenerationConfig(max_new_tokens=4), eos_id=-1)
@@ -180,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report["gpu_mem_peak_mb"] = round(torch.cuda.max_memory_allocated() / 1e6, 1)
             if args.disk_cache:
                 import tempfile
+
                 with tempfile.TemporaryDirectory() as td:
                     engine.cache_dir = Path(td)
                     engine._active_schema_hash = None

@@ -136,7 +136,12 @@ class HybridDecodeCache:
                         (batch_size, config.linear_qkv_dim, k_minus_1), device=device, dtype=dtype
                     )
                     self.gdn_states[i] = torch.zeros(
-                        (batch_size, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim),
+                        (
+                            batch_size,
+                            config.linear_num_value_heads,
+                            config.linear_key_head_dim,
+                            config.linear_value_head_dim,
+                        ),
                         device=device,
                         dtype=torch.float32,
                     )
