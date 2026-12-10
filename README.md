@@ -16,7 +16,7 @@ The CLI and OpenAI-compatible server for **Cero-1-ttSQL**, Konic's 4B text-to-SQ
 
 - **Fast on one GPU:** a 1K-token prompt gets its first token in 0.08 s, and the answer streams at 139 tokens per second. Even a 250K-token prompt starts in 19.7 s.
 - **Schema caching:** a schema is read once. Later questions on it start answering in 0.04 to 0.42 s, and 32 questions on one schema decode together at 1,313 tokens per second.
-- **Small:** 8.4 GB of weights, or 5.3 GB in 8-bit mode at almost the same speed.
+- **Small:** 8.4 GB of weights. 8-bit mode needs 5.3 GB of GPU memory and answers batched questions at almost the same speed.
 - **Drop-in:** OpenAI-compatible chat completions with streaming, plus a plain `/v1/sql` endpoint.
 
 ## Quickstart
