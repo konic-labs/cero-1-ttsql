@@ -1,4 +1,4 @@
-"""Standalone CLI for Cero-1 text-to-SQL runtime (`cero1 query | prime | serve | bench`)."""
+"""The `cero1` command for the Cero-1 text-to-SQL runtime: `ask` (alias `query`), `prime`, `serve` and `bench`."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def _read_schema(schema_arg: str) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="cero1", description="Standalone Konic Cero-1 text-to-SQL CLI")
+    parser = argparse.ArgumentParser(prog="cero1", description="Cero-1-ttSQL, Konic's text-to-SQL model: ask, prime, serve and bench")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def _add_common(sp: argparse.ArgumentParser) -> None:
@@ -61,7 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             help="Optional directory for persistent disk schema cache (disabled unless set)",
         )
 
-    p_prime = sub.add_parser("prime", help="Prime a schema into the disk state cache")
+    p_prime = sub.add_parser("prime", help="Read a schema once and save its state in --cache-dir")
     _add_common(p_prime)
     p_prime.add_argument("--schema", required=True, help="Path to SQL DDL file or inline schema text")
     p_prime.add_argument("--dialect", default="sqlite", choices=["sqlite", "postgresql", "spark"])
@@ -77,7 +77,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_query.add_argument("--no-comments", action="store_true")
     p_query.add_argument("--json", dest="as_json", action="store_true")
 
-    p_serve = sub.add_parser("serve", help="Run lean HTTP server with shared-schema caching")
+    p_serve = sub.add_parser("serve", help="Run the HTTP server: SQL endpoints and an OpenAI-compatible API, with schema caching")
     _add_common(p_serve)
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8080)
@@ -170,7 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 [600 + ((b * 37 + i) % 500) for i in range(args.question_tokens)] for b in range(args.batch_size)
             ]
             primed, _, prime_ms = engine.prime_schema_ids(prefix_ids, use_disk_cache=False)
-            # Warmup 1 short run
+            # Warm up with one short run
             engine.generate_from_primed(primed, suffix_batch[:1], gen_cfg=GenerationConfig(max_new_tokens=4), eos_id=-1)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()

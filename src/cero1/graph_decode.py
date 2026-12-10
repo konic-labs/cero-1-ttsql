@@ -1,9 +1,9 @@
 """Schema-independent CUDA-Graph B=1 greedy decode runner for the Cero-1 model.
 
-Captures ONE CUDA Graph per engine lifetime (all 32 hybrid layers + 248k greedy LM head +
-GPU cursor advance). Shared and private KV caches are bound via tiny GPU pointer tables
-before decoding, so there is ZERO recapture across schemas, prefix lengths (0 to 250k+),
-or private buffer sizes, and ZERO KV memory duplication.
+Captures one CUDA Graph for the whole decode step (all 32 hybrid layers, the 248k greedy LM head
+and the GPU cursor advance). Shared and private KV caches are bound through small GPU pointer tables
+before decoding, so the graph is never recaptured for a new schema, prefix length (0 to 250k+)
+or private buffer size, and no KV memory is duplicated.
 """
 
 from __future__ import annotations

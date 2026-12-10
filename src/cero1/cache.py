@@ -115,7 +115,7 @@ class HybridDecodeCache:
         self.priv_valid_mask: torch.Tensor | None = None  # Optional [B, max_priv_len] bool for ragged suffixes
         self.pos_offsets: torch.Tensor | None = None  # Optional [B] int64 exact RoPE positions per seq
 
-        # Zero-copy shared schema KV references (never duplicated across batch_size!)
+        # Zero-copy shared schema KV references (never duplicated across batch_size)
         self.shared_k: dict[int, torch.Tensor] = {}
         self.shared_v: dict[int, torch.Tensor] = {}
 
@@ -147,7 +147,7 @@ class HybridDecodeCache:
                     )
             else:
                 if primed is not None and i in primed.shared_k:
-                    # ZERO-COPY shared reference [1, H_kv, L_schema, D]
+                    # Zero-copy shared reference [1, H_kv, L_schema, D]
                     self.shared_k[i] = primed.shared_k[i].to(device)
                     self.shared_v[i] = primed.shared_v[i].to(device)
                 self.priv_k[i] = torch.empty(

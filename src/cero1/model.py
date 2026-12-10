@@ -1,6 +1,6 @@
 """Clean-room standalone PyTorch + Triton implementation of Cero-1, a 4B hybrid model.
 
-Loads weights directly from HuggingFace safetensors checkpoints (either full multimodal
+Loads weights directly from Hugging Face safetensors checkpoints (either full multimodal
 `model.language_model.*` checkpoints or exported text-only `model.*` checkpoints) with
 zero `transformers` runtime dependency. Supports BF16/FP32 and stock per-channel INT8 weights.
 """

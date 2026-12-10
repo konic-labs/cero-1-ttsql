@@ -2,9 +2,9 @@
 
 Designed for single-graph capture per engine lifetime:
 - Zero Python/host synchronization and zero dynamic allocations inside the decode step.
-- Reads shared and private KV buffers through GPU int64 pointer tables so ONE captured
-  CUDA Graph works across any schema, any prefix length (0 to 250k+), and any private
-  cache capacity with zero recapture and zero KV memory duplication.
+- Reads shared and private KV buffers through GPU int64 pointer tables, so one captured
+  CUDA Graph works across any schema, any prefix length (0 to 250k+) and any private
+  cache capacity, with no recapture and no KV memory duplication.
 - Unified Split-K over total_len = L_shared + L_priv saturates GPU SMs at long contexts
   while skipping idle splits at short contexts.
 """

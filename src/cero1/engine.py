@@ -61,7 +61,7 @@ def format_schema_prefix(schema_ddl: str, dialect: str = "sqlite", system_prompt
 
 
 def format_question_suffix(question: str, *, comments: bool = True, evidence: str = "") -> str:
-    """Question-specific suffix placed AFTER the shared schema prefix (thinking off)."""
+    """Question-specific suffix, placed after the shared schema prefix (thinking off)."""
     parts = [f"Comments: {'on' if comments else 'off'}"]
     if evidence.strip():
         parts.append(f"Notes: {evidence.strip()}")

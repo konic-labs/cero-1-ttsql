@@ -1,13 +1,13 @@
-"""Hydragen-style Shared-Schema Batched Attention (headline public kernel).
+"""Shared-schema batched attention, in the style of Hydragen.
 
 When B concurrent questions share a primed schema KV prefix `K_shared, V_shared` of shape
 `[1, H_kv, L_s, D]` and each question has a small private KV suffix `K_priv, V_priv` of shape
 `[B, H_kv, L_p, D]`, naively expanding K_shared/V_shared reads the schema KV B times from GPU memory.
 
-Instead, we decompose attention EXACTLY via online-softmax log-sum-exp (LSE) combining:
+Instead, attention is decomposed exactly via online-softmax log-sum-exp (LSE) combining:
   1. Shared prefix pass: reshape Q [B, H_q, Q_len, D] -> [H_kv, M, D] where M = B * G_q * Q_len.
      A tiled Triton flash-attention kernel (with Split-K along L_s when M is small and L_s is long
-     so all GPU SMs stay busy) streams K_shared/V_shared ONCE across M queries using tensor-core
+     so all GPU SMs stay busy) streams K_shared/V_shared once across M queries using tensor-core
      `tl.dot`, returning exact (O_shared, LSE_shared).
   2. Private suffix pass: causal attention over tiny K_priv/V_priv -> (O_priv, LSE_priv).
   3. Exact LSE merge: combines (O_shared, LSE_shared) and (O_priv, LSE_priv) with zero approximation.
@@ -326,7 +326,7 @@ def _shared_prefix_pass(
                 num_warps=num_warps,
             )
     else:
-        # Exact batched matmul reference (still shares K_shared/V_shared across all M queries!)
+        # Exact batched matmul reference (still shares K_shared/V_shared across all M queries)
         scores = torch.matmul(q_grouped.float(), ks.float().transpose(-2, -1)) * scale  # [H_kv, M, L_s]
         lse_flat = torch.logsumexp(scores, dim=-1)  # [H_kv, M]
         probs = torch.exp(scores - lse_flat.unsqueeze(-1))

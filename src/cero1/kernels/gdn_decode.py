@@ -8,7 +8,7 @@ Performs one decode step in-place on `state` [B, H_v, D_k, D_v] (fp32):
   5. S <- S + k[:, None] * delta[None, :]
   6. y = sum_k S[k, v] * q[k]
 
-Reads S once and writes S once from GPU memory per decode step (4x less memory traffic than unfused ops).
+Reads S once and writes S once from GPU memory per decode step, instead of once per unfused op.
 """
 
 from __future__ import annotations

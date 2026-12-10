@@ -147,7 +147,7 @@ def test_prime_and_fork_disk_cache_and_ragged_batch_exact_parity(tmp_path: Path)
     fork_cache = HybridDecodeCache(cero_model.config, 3, 64, torch.device("cpu"), torch.float32, primed=primed2)
     assert fork_cache.shared_k[3].data_ptr() == primed2.shared_k[3].data_ptr()
 
-    # Ragged question suffixes (lengths 7, 11, 5) batched via Hydragen decode vs independent HF greedy!
+    # Ragged question suffixes (lengths 7, 11, 5) batched via Hydragen decode vs independent HF greedy decoding
     suffixes = [
         [50, 51, 52, 53, 54, 55, 56],
         [60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70],
@@ -375,7 +375,7 @@ def test_openai_chat_completions_endpoint_and_prefix_split(tmp_path: Path) -> No
             assert body["usage"]["prompt_tokens"] > 0
             assert body["cero1_meta"]["cache_hit"] is False
 
-        # Second question on identical schema must hit the primed cache!
+        # A second question on the same schema must hit the primed cache
         msgs2 = [
             msgs[0],
             {
