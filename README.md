@@ -66,6 +66,7 @@ Benchmarks, prompt format and training are on the [model card](https://huggingfa
 | Guide | What it covers |
 |---|---|
 | [Quickstart](docs/quickstart.md) | Install, a first question, a first server |
+| [Playground](docs/playground.md) | A local web page: pick a database, ask, run the SQL read-only |
 | [CLI](docs/cli.md) | Every command and option |
 | [Server API](docs/server-api.md) | Endpoints, request and reply fields, OpenAI compatibility |
 | [Prompt format](docs/prompt-format.md) | The layout the model was trained on, and its answers |

@@ -95,4 +95,5 @@ The server uses only the Python standard library. It accepts connections in para
 | `src/cero1/graph_decode.py` | The single-request CUDA graph |
 | `src/cero1/chat.py` | Chat templates, tool-call parsing and streaming |
 | `src/cero1/parse.py` | Splitting a reply into comment, query or refusal |
+| `src/cero1/playground/` | The local web playground: its backend, the sample databases and the page |
 | `src/cero1/kernels/` | The fused Triton kernels and their PyTorch versions |

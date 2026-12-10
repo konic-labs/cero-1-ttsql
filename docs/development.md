@@ -23,8 +23,9 @@ pytest tests/ -v
 | `test_cuda_kernels.py` | Each Triton kernel against its PyTorch version, plus the single-request CUDA graph | A GPU |
 | `test_chat.py` | Tool-call parsing and streaming. Two tests also compare chat rendering with `transformers` | Those two need `CERO1_MODEL_DIR`, a local model folder |
 | `test_cli.py` | Reading `--schema` from a file or from inline text | Nothing |
+| `test_playground.py` | The playground: the sample databases, read-only runs, and questions asked through the real HTTP server. A stand-in engine replies with two answers the real model gave, a query and a refusal | Nothing |
 
-Without a GPU, 16 tests run and 14 skip. Before release, the full suite passed on a GPU, 29 of 29; `test_cli.py` came later.
+Without a GPU, 25 tests run and 14 skip. Before release, the full suite passed on a GPU, 29 of 29; `test_cli.py` and `test_playground.py` came later. The playground has not yet been run against the real model.
 
 To include the chat rendering tests, point them at the model:
 

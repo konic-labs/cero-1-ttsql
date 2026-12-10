@@ -101,6 +101,7 @@ The server finds the schema part of the prompt and caches it, just as `/v1/sql` 
 
 ## Next
 
+- [Playground](playground.md): try the model in a local web page, on sample databases or your own.
 - [CLI](cli.md): every command and option.
 - [Server API](server-api.md): every endpoint, field and default.
 - [Prompt format](prompt-format.md): the layout the model expects, and its answers.
