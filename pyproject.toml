@@ -18,6 +18,12 @@ dependencies = [
     "fla-core>=0.6.1; sys_platform == 'linux'",
 ]
 
+[project.urls]
+Homepage = "https://konic.io/fields"
+Repository = "https://github.com/konic-labs/cero-1-ttsql"
+Documentation = "https://github.com/konic-labs/cero-1-ttsql/tree/main/docs"
+Model = "https://huggingface.co/konic-labs/cero-1-ttsql"
+
 [project.optional-dependencies]
 sql = ["sqlglot>=25.0.0"]
 dev = ["pytest>=8.0.0", "transformers>=5.0.0", "sqlglot>=25.0.0"]
