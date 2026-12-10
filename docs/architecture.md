@@ -33,7 +33,7 @@ The primed state is kept on the GPU and reused for as long as questions arrive o
 
 ## Decoding one request
 
-A single request decodes through one CUDA graph: the whole step, from the 32 layers to the choice of the next token, captured once and replayed for every token. Each request's caches are bound to the graph through small tables of pointers, so the same graph serves any schema, at any length up to 250K tokens, with no new capture.
+A single greedy request in BF16 decodes through one CUDA graph: the whole step, from the 32 layers to the choice of the next token, captured once and replayed for every token. Each request's caches are bound to the graph through small tables of pointers, so the same graph serves any schema, at any length up to 250K tokens, with no new capture.
 
 ## Decoding many questions together
 
@@ -67,7 +67,7 @@ Every kernel has a plain PyTorch version that gives the same result. The tests c
 
 ## 8-bit mode
 
-With `--quant int8`, the weights of the linear layers in every block are stored in 8 bits, with one scale per output channel. Products run in BF16 straight from the 8-bit weights: a matrix-vector kernel for one request, and a tiled tensor-core kernel for batches. The model then needs 5.3 GB of GPU memory with an 8K schema primed, instead of 8.8 GB.
+With `--quant int8`, the weights of the linear layers in every block are stored in 8 bits, with one scale per output channel. Products run in BF16 straight from the 8-bit weights: a matrix-vector kernel for one request, and a tiled tensor-core kernel for batches. With an 8K schema primed, the model then holds 5.3 GB of GPU memory instead of 8.8 GB.
 
 ## Idle offload
 

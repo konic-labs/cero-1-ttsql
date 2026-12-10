@@ -77,9 +77,9 @@ cero1 serve --model konic-labs/cero-1-ttsql --port 8080 --served-model-name cero
 | `--idle-unload-s` | `0` (off) | After this many idle seconds, move the weights to CPU memory and free the GPU. The next request moves them back |
 | `--request-log` | off | A file that gets one JSON line per chat request: the last message, the reply, token counts, cache hit and timings |
 
-Before it starts listening, the server captures the CUDA graph it uses to decode single requests. The [Server API](server-api.md) guide covers every endpoint.
+Before it starts listening, the server captures the CUDA graph it uses to decode single greedy requests in BF16. The [Server API](server-api.md) guide covers every endpoint.
 
-With `--idle-unload-s`, an idle server holds 0.7 GB of GPU memory. Moving the weights back took 1.2 s in BF16 and 0.6 s in 8-bit mode.
+With `--idle-unload-s`, an idle server keeps 0.7 GB of GPU memory allocated by PyTorch. Moving the weights back took 1.2 s in BF16 and 0.6 s in 8-bit mode.
 
 ## `cero1 bench`
 

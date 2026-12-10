@@ -31,7 +31,7 @@ Decode tokens per second:
 | 16 | 662 | 655 | 569 | 641 |
 | 32 | 1,305 | 1,313 | 1,282 | 1,286 |
 
-The single-question row was measured before single-request decode moved to a CUDA graph. In BF16, one request now decodes at about 139 tokens per second, as in the table above. In 8-bit mode, single requests still run without the graph.
+The single-question row was measured before single-request decode moved to a CUDA graph. In BF16 with greedy decoding, one request now decodes at about 139 tokens per second, as in the table above. In 8-bit mode, single requests still run without the graph.
 
 GPU memory in the same runs:
 
@@ -84,7 +84,7 @@ For an 8K schema:
 | Read the schema and save its state to disk | 1,170 ms | 1,072 ms |
 | Load the state back from disk | 208 ms | 106 ms |
 | Move the weights to CPU memory | 4.6 s | 1.7 s |
-| GPU memory left while offloaded | 0.7 GB | 0.7 GB |
+| GPU memory left while offloaded (PyTorch allocated) | 0.7 GB | 0.7 GB |
 | Move the weights back to the GPU | 1.2 s | 0.6 s |
 
 The disk cache is on with `--cache-dir`, and idle offload with `cero1 serve --idle-unload-s`. See the [CLI guide](cli.md).
