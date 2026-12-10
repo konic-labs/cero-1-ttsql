@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://konic.io/fields"
+Homepage = "https://konic.io"
 Repository = "https://github.com/konic-labs/cero-1-ttsql"
 Documentation = "https://github.com/konic-labs/cero-1-ttsql/tree/main/docs"
 Model = "https://huggingface.co/konic-labs/cero-1-ttsql"
