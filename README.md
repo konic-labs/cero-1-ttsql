@@ -1,82 +1,82 @@
-# Cero-1 Text-to-SQL Runtime (`cero-1-ttsql`)
+<p align="center">
+  <img src="docs/assets/cero-1-banner.png" alt="Cero-1 by Konic" width="100%">
+</p>
 
-A lean, standalone PyTorch + Triton inference runtime, CLI, and OpenAI-compatible HTTP server built specifically for **Konic Cero-1** (a 4B hybrid GatedDeltaNet + GQA text-to-SQL model based on Qwen3.5-4B).
+<p align="center">
+  <a href="https://huggingface.co/konic-labs/cero-1-ttsql"><strong>Model on Hugging Face</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="#docs"><strong>Docs</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://konic.io/fields"><strong>Konic Fields</strong></a>
+</p>
 
-No vLLM, SGLang, or compiled C++ wheel required.
+# Cero-1-ttSQL runtime
 
-## Highlights
+The CLI and OpenAI-compatible server for **Cero-1-ttSQL**, Konic's 4B text-to-SQL model. A small PyTorch and Triton runtime made for this one model: give it a schema and a question, get back one read-only query.
 
-- **Shared-schema prime-and-fork + optional disk cache:** Prefill a large database schema once, keep its hybrid GDN + KV state, and answer later questions on it in milliseconds. Persisting states to disk is opt-in with `--cache-dir` (a 250k-token schema state is about 8 GB).
-- **Hydragen-style shared-schema batched attention (with Split-K):** Reads the shared schema KV cache once from GPU memory across all concurrent questions on the same schema, merging shared prefix and private question suffix with exact online-softmax LSE combining.
-- **Fused public Triton kernels:** Fused dense BF16 GDN decode step, fused W8A16 per-channel weight-only linear, fused 248k LM-head GEMV + sampler, fused causal conv1d + SiLU decode step, and fused zero-centered / gated RMSNorm + residual + SwiGLU, with exact PyTorch fallbacks on CPU.
-- **On-demand GPU memory & stock INT8 mode:** Automatically offloads weights to CPU RAM when idle (`--idle-unload-s`) and supports per-channel INT8 weight-only quantization (`--quant int8`).
-- **Long context:** The model's native 262,144-token window. Prompts are prefilled with BF16 flash attention in 32k-token chunks, and single-request decode runs from one captured CUDA graph.
-- **OpenAI-compatible HTTP server:** Serves `/v1/chat/completions`, `/v1/models`, `/v1/sql`, `/v1/sql/batch`, `/v1/prime`, and `/health` with automatic shared-schema prefix caching. Chat completions support SSE streaming and tool calling: prompts are rendered with the model's own `chat_template.jinja`, and tool calls are parsed into OpenAI `tool_calls`. `--served-model-name` sets the model id and `--request-log` writes one JSON line per request.
+- **Fast on one GPU:** a 1K-token prompt gets its first token in 0.08 s, and the answer streams at 139 tokens per second. Even a 250K-token prompt starts in 19.7 s.
+- **Schema caching:** a schema is read once. Later questions on it start answering in 0.04 to 0.42 s, and 32 questions on one schema decode together at 1,313 tokens per second.
+- **Small:** 8.4 GB of weights, or 5.3 GB in 8-bit mode at almost the same speed.
+- **Drop-in:** OpenAI-compatible chat completions with streaming, plus a plain `/v1/sql` endpoint.
 
 ## Quickstart
-
-The weights are on Hugging Face as [`konic-labs/cero-1-ttsql`](https://huggingface.co/konic-labs/cero-1-ttsql). `--model` takes that repo id (downloaded once into the Hugging Face cache) or a local directory.
 
 ```bash
 git clone https://github.com/konic-labs/cero-1-ttsql && cd cero-1-ttsql
 pip install -e .
-
-# Start the HTTP server (OpenAI /v1/chat/completions + /v1/sql)
-cero1 serve --model konic-labs/cero-1-ttsql --port 8080 --served-model-name cero-1-ttsql-4b --idle-unload-s 300
-
-# Answer a single question (`ask` and `query` are aliases)
-cero1 ask --model konic-labs/cero-1-ttsql --schema schema.sql --question "Top 5 customers by revenue"
-
-# Prime a schema into a disk cache (the disk cache is used only when --cache-dir is set)
-cero1 prime --model konic-labs/cero-1-ttsql --cache-dir ~/.cache/cero1 --schema schema.sql --dialect sqlite
-
-# Benchmark shared-schema batched throughput (BF16 or fused W8A16 INT8)
-cero1 bench --model konic-labs/cero-1-ttsql --schema-tokens 8192 --batch-size 32 --gen-tokens 64 --quant none --disk-cache --offload
 ```
 
-The server decodes greedily and with thinking off unless a request says otherwise; the model was trained that way and sampling lowers accuracy.
+Ask one question. `--model` takes the Hugging Face repo id and downloads the weights once; `--schema` takes a file of `CREATE TABLE` statements, or the schema text itself.
 
-## Verified Benchmarks (NVIDIA RTX PRO 6000 Blackwell 96 GB)
+```bash
+echo "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, country TEXT);" > schema.sql
+cero1 ask --model konic-labs/cero-1-ttsql --schema schema.sql \
+  --question "How many customers are from Germany?"
+```
 
-All 27 CPU + CUDA kernel, runtime and server tests pass (`pytest tests/ -v`). Real 4B weight parity against HuggingFace `Qwen3_5ForCausalLM` achieves **0.999942** logit cosine similarity (`max_abs_diff = 0.0938`) and **32/32 exact greedy token match**. Greedy answers from the server match vLLM token for token on 12/12 held-out evaluation prompts and on 5/5 long prompts of 18k to 57k tokens.
+It prints the model's reply: a one-line plan comment and the query, or a refusal that names what is missing. Add `--json` for the parts and timings.
 
-### Single Request Through the HTTP Server (BF16, greedy, streamed)
+Or serve it:
 
-| Prompt tokens | First token, new schema | First token, cached schema | Decode |
-| ---: | ---: | ---: | ---: |
-| 1,145 | 0.08 s | 0.04 s | 138.6 tok/s |
-| 8,156 | 0.31 s | 0.04 s | 135.4 tok/s |
-| 32,123 | 1.22 s | 0.07 s | 125.5 tok/s |
-| 64,138 | 2.81 s | 0.11 s | 114.9 tok/s |
-| 128,106 | 7.10 s | 0.20 s | 99.2 tok/s |
-| 250,128 | 19.72 s | 0.42 s | 77.7 tok/s |
+```bash
+cero1 serve --model konic-labs/cero-1-ttsql --port 8080 --served-model-name cero-1-ttsql-4b
+```
 
-Peak GPU memory stays under 27 GB at 250k tokens. `/v1/sql/batch` on one 8,192-token schema reaches 182 tok/s at `B=8` and 640 tok/s at `B=32`.
+```bash
+curl localhost:8080/v1/sql -H 'Content-Type: application/json' -d '{
+  "schema": "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, country TEXT);",
+  "question": "How many customers are from Germany?",
+  "dialect": "sqlite"}'
+```
 
-### Shared-Schema Batched Decode (`L_schema = 8,192`, `64` generated tokens per request)
+Any OpenAI client works too: point it at `http://localhost:8080/v1` and use the model `cero-1-ttsql-4b`.
 
-Measured with `cero1 bench` before the CUDA-graph single-request decode: `B=1` is now about 135 tok/s (table above). The batched path (`B >= 2`) is unchanged.
+## The model
 
-| Mode | GPU Memory | Schema Prime (8k) | Suffix Prefill (`B=32`) | `B=1` Decode | `B=8` Decode | `B=16` Decode | `B=32` Decode | `B=32` End-to-End |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **BF16 (`--quant none`)** | 8.84 GB | 224.6 ms (36.5k tok/s) | 41.0 ms | 47.0 tok/s | 329.1 tok/s | 654.9 tok/s | **1,312.8 tok/s** | **1,278.6 tok/s** |
-| **W8A16 INT8 (`--quant int8`)** | **5.28 GB** (-40%) | 244.0 ms (33.6k tok/s) | 40.5 ms | 45.7 tok/s | 321.9 tok/s | 641.3 tok/s | **1,285.5 tok/s** | **1,253.0 tok/s** |
+On 887 held-out questions over databases it never saw, Cero-1-ttSQL scores 74.5%, ahead of the 35B model that taught it (69.8%). It also knows when to say no: 97% of the questions the schema cannot answer get a right refusal.
 
-### Hydragen Shared-Schema Attention vs Materialized SDPA (`H_q=16, H_kv=4, D=256`)
+<p align="center">
+  <img src="docs/assets/cero-1-ttsql-accuracy.png" alt="Execution accuracy. Held-out test, 887 questions: Cero-1-ttSQL 4B 74.5, its 35B teacher 69.8, its 4B base 53.0. Questions the schema cannot answer, 169: Cero-1-ttSQL 97.0, teacher 69.8, base 55.0." width="100%">
+</p>
 
-| Shared Schema (`L_s`) | Batch (`B`) | Hydragen Split-K | Materialized SDPA | Speedup | Shared KV Storage |
-| ---: | ---: | ---: | ---: | ---: | :--- |
-| 8,192 | 32 | 596 us | 722 us | **1.21x** | 1x (zero-copy) vs 32x |
-| 16,384 | 16 | 592 us | 722 us | **1.22x** | 1x (zero-copy) vs 16x |
-| 16,384 | 32 | 594 us | 1,426 us | **2.40x** | 1x (zero-copy) vs 32x |
+Benchmarks, prompt format and training are on the [model card](https://huggingface.co/konic-labs/cero-1-ttsql).
 
-### Disk Schema Cache & Idle GPU Offload (`L_schema = 8,192`)
+## Docs
 
-| Mode | Cold Disk Prime + Save | Warm Disk Cache Load | Offload to CPU RAM | GPU Memory When Offloaded | Reload to GPU |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **BF16** | 1,169.5 ms | **207.9 ms** (5.6x) | 4,617.5 ms | 711.5 MB | 1,172.5 ms |
-| **W8A16 INT8** | 1,071.6 ms | **106.5 ms** (10.1x) | 1,725.5 ms | 711.5 MB | **644.2 ms** |
+| Guide | What it covers |
+|---|---|
+| [Quickstart](docs/quickstart.md) | Install, a first question, a first server |
+| [CLI](docs/cli.md) | Every command and option |
+| [Server API](docs/server-api.md) | Endpoints, request and reply fields, OpenAI compatibility |
+| [Prompt format](docs/prompt-format.md) | The layout the model was trained on, and its answers |
+| [Performance](docs/performance.md) | Speed and memory, measured |
+| [Architecture](docs/architecture.md) | The engine, the schema cache and the kernels |
+| [Development](docs/development.md) | Tests and parity checks |
+
+## Requirements
+
+Python 3.11 or later. For real use, Linux with an NVIDIA GPU; the numbers above were measured on one RTX PRO 6000 Blackwell. Each fused kernel also has a plain PyTorch version, so more than half of the test suite runs without a GPU.
 
 ## License
 
-Apache-2.0.
+Apache 2.0. Cero-1-ttSQL is part of [Konic Fields](https://konic.io/fields), our research program for specialized small models.
