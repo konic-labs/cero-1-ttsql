@@ -6,8 +6,6 @@
   <a href="https://huggingface.co/konic-labs/cero-1-ttsql"><strong>Model on Hugging Face</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#docs"><strong>Docs</strong></a>
-  &nbsp;&middot;&nbsp;
-  <a href="https://konic.io/fields"><strong>Konic Fields</strong></a>
 </p>
 
 # Cero-1-ttSQL runtime
@@ -79,4 +77,4 @@ Python 3.11 or later. For real use, Linux with an NVIDIA GPU; the numbers above 
 
 ## License
 
-Apache 2.0. Cero-1-ttSQL is part of [Konic Fields](https://konic.io/fields), our research program for specialized small models.
+Apache 2.0. See [LICENSE](LICENSE).
