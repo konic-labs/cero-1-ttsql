@@ -83,6 +83,6 @@ Use greedy decoding, as the model was trained. It is the default everywhere in t
 | Temperature 0.5, top-p 0.95 | 74.33 |
 | Temperature 0.7, top-p 0.8, top-k 20 | 74.03 |
 | Temperature 1.0, top-p 0.95 | 72.94 |
-| Temperature 1.0, no top-p or top-k | 71.93 |
+| No settings sent, so vLLM's defaults at the time (temperature 1.0) | 71.93 |
 
 Execution accuracy on 887 held-out questions, served with vLLM. Each sampled setting is the mean of three seeds. Greedy output can shift slightly between server launches, so read differences of about half a point as noise. Our final greedy run scored 74.52.

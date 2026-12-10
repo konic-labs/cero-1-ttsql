@@ -89,7 +89,7 @@ For an 8K schema:
 
 The disk cache is on with `--cache-dir`, and idle offload with `cero1 serve --idle-unload-s`. See the [CLI guide](cli.md).
 
-## Same answers as vLLM
+## Same accuracy as vLLM
 
 Speed does not cost accuracy. On the 887-question held-out test, with greedy decoding:
 
