@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cero-1-ttSQL playground</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='%23f6cf62'%3E%3Cpath d='M0 44C16 52 30 54 41 54L62 92C52 94 40 94 34 93C16 90 4 70 0 44z'/%3E%3Cpath d='M54 54C72 54 86 52 100 44C97 66 88 82 75 89z'/%3E%3Cpath d='M30 12L52 54M73 92L75 96' fill='none' stroke='%23f6cf62' stroke-width='7' stroke-linecap='round'/%3E%3Cellipse cx='27' cy='7' rx='5' ry='11' transform='rotate(-28 27 7)'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <svg class="sign" viewBox="0 0 100 100" aria-hidden="true"><path d="M0 44C16 52 30 54 41 54L62 92C52 94 40 94 34 93C16 90 4 70 0 44z"/><path d="M54 54C72 54 86 52 100 44C97 66 88 82 75 89z"/><path d="M30 12L52 54M73 92L75 96" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="27" cy="7" rx="5" ry="11" transform="rotate(-28 27 7)"/></svg>
+    <h1>Cero-1-ttSQL</h1>
+    <span class="tag">Playground</span>
+  </div>
+  <div class="status" id="status" title="">
+    <span class="dot"></span><span id="status-text">Checking the model server</span>
+  </div>
+  <svg class="mark" viewBox="0 0 104 104" role="img" aria-label="Konic"><path fill="#ff4d6d" d="M16.871 90.34A52 52 0 0 1 67.639 2.407A3.328 3.328 0 0 1 69.52 7.245L22.001 89.55A3.328 3.328 0 0 1 16.871 90.34ZM34.48 96.755L81.999 14.45A3.328 3.328 0 0 1 87.129 13.66A52 52 0 0 1 36.361 101.593A3.328 3.328 0 0 1 34.48 96.755Z"/></svg>
+</header>
+
+<div class="grid">
+  <aside class="rail">
+    <section class="cell">
+      <h2>Database</h2>
+      <ul class="dbs" id="dbs"></ul>
+      <button type="button" class="ghost" id="open-file">Open a SQLite file</button>
+      <input type="file" id="file" hidden>
+    </section>
+    <section class="cell grow">
+      <h2>Schema <span class="count" id="schema-count"></span></h2>
+      <div class="schema" id="schema"><p class="quiet">Pick a database.</p></div>
+    </section>
+  </aside>
+
+  <main class="work">
+    <section class="cell">
+      <h2>Question</h2>
+      <textarea id="question" rows="2" placeholder="Ask in English or Turkish" spellcheck="false"></textarea>
+      <div class="chips" id="chips"></div>
+      <details class="notes">
+        <summary>Notes</summary>
+        <input type="text" id="notes" placeholder="Business terms, for example: an active customer has status = 'A'">
+      </details>
+      <div class="actions">
+        <button type="button" class="primary" id="ask">Ask</button>
+        <span class="hint">Ctrl+Enter</span>
+      </div>
+    </section>
+
+    <section class="cell">
+      <h2>Answer</h2>
+      <div id="answer"><p class="quiet">Pick a database, then ask a question. The answer shows the plan and the query.</p></div>
+    </section>
+
+    <section class="cell">
+      <h2>SQL <span class="count">read-only</span></h2>
+      <textarea id="sql" class="code" rows="6" placeholder="SELECT ..." spellcheck="false"></textarea>
+      <div class="actions">
+        <button type="button" class="primary" id="run">Run</button>
+        <span class="hint">Ctrl+Enter</span>
+      </div>
+    </section>
+
+    <section class="cell grow">
+      <h2>Rows <span class="count" id="rows-meta"></span></h2>
+      <div id="rows"><p class="quiet">Run a query to see its rows.</p></div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

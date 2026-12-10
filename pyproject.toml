@@ -30,9 +30,13 @@ dev = ["pytest>=8.0.0", "transformers>=5.0.0", "sqlglot>=25.0.0"]
 
 [project.scripts]
 cero1 = "cero1.cli:main"
+cero1-playground = "cero1.playground.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+cero1 = ["playground/static/*", "playground/static/fonts/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
