@@ -1,4 +1,4 @@
-"""Clean-room standalone PyTorch + Triton implementation of Qwen3.5-4B (Cero-1).
+"""Clean-room standalone PyTorch + Triton implementation of Cero-1, a 4B hybrid model.
 
 Loads weights directly from HuggingFace safetensors checkpoints (either full multimodal
 `model.language_model.*` checkpoints or exported text-only `model.*` checkpoints) with
@@ -374,7 +374,7 @@ class DecoderBlock(nn.Module):
 
 
 class CeroQwen35Model(nn.Module):
-    """Standalone inference-only Qwen3.5-4B text model."""
+    """Standalone inference-only Cero-1 text model (4B hybrid)."""
 
     def __init__(self, config: Qwen35Config) -> None:
         super().__init__()
@@ -466,7 +466,7 @@ class CeroQwen35Model(nn.Module):
         *,
         dtype: torch.dtype = torch.bfloat16,
     ) -> "CeroQwen35Model":
-        """Load directly from HF `Qwen3_5ForCausalLM` or `Qwen3_5ForConditionalGeneration` state dict."""
+        """Load directly from a Hugging Face state dict, in its text-only or full multimodal layout."""
         model = cls(config).to(dtype=dtype)
 
         def _strip_prefix(k: str) -> str:

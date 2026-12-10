@@ -74,7 +74,7 @@ if _HAS_TRITON:
         g_val = tl.load(G_ptr + b * stride_gb + hv * stride_gh).to(tl.float32)
         beta_val = tl.load(B_ptr + b * stride_bb + hv * stride_bh).to(tl.float32)
 
-        # Exact L2 norm + 1/sqrt(D_K) query scaling (matching HF Qwen3.5 l2norm eps=1e-6)
+        # Exact L2 norm + 1/sqrt(D_K) query scaling (matching the reference l2norm, eps=1e-6)
         q_inv = tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6) * (1.0 / tl.sqrt(float(D_K)))
         k_inv = tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
         q = q * q_inv

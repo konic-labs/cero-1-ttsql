@@ -61,7 +61,7 @@ def format_schema_prefix(schema_ddl: str, dialect: str = "sqlite", system_prompt
 
 
 def format_question_suffix(question: str, *, comments: bool = True, evidence: str = "") -> str:
-    """Question-specific suffix placed AFTER the shared schema prefix (Qwen3.5 thinking off)."""
+    """Question-specific suffix placed AFTER the shared schema prefix (thinking off)."""
     parts = [f"Comments: {'on' if comments else 'off'}"]
     if evidence.strip():
         parts.append(f"Notes: {evidence.strip()}")
@@ -72,7 +72,7 @@ def format_question_suffix(question: str, *, comments: bool = True, evidence: st
 
 
 def format_chat_messages(messages: Sequence[dict[str, Any]], *, enable_thinking: bool = False) -> str:
-    """Format OpenAI-style chat messages using Qwen3.5 chat template tokens."""
+    """Format OpenAI-style chat messages using the model's chat template tokens."""
     chunks: list[str] = []
     for m in messages:
         role = str(m.get("role", "user"))

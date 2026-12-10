@@ -1,4 +1,4 @@
-"""Schema-independent CUDA-Graph B=1 greedy decode runner for CeroQwen35Model.
+"""Schema-independent CUDA-Graph B=1 greedy decode runner for the Cero-1 model.
 
 Captures ONE CUDA Graph per engine lifetime (all 32 hybrid layers + 248k greedy LM head +
 GPU cursor advance). Shared and private KV caches are bound via tiny GPU pointer tables

@@ -1,4 +1,4 @@
-"""Numerical parity and runtime tests for standalone Cero-1 (cero-1-ttsql) vs HF Qwen3.5."""
+"""Numerical parity and runtime tests for standalone Cero-1 (cero-1-ttsql) vs the transformers reference."""
 
 from __future__ import annotations
 

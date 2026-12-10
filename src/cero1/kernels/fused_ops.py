@@ -163,7 +163,7 @@ if _HAS_TRITON:
 
 
 def rmsnorm_zero_centered(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Qwen3.5 RMSNorm: ((x / rms(x)) * (1.0 + weight)).to(x.dtype)."""
+    """Zero-centered RMSNorm: ((x / rms(x)) * (1.0 + weight)).to(x.dtype)."""
     if _HAS_TRITON and x.is_cuda and x.shape[-1] <= 8192:
         orig_shape = x.shape
         x2d = x.contiguous().view(-1, orig_shape[-1])
@@ -208,7 +208,7 @@ def rmsnorm_gated(
     weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Qwen3.5 GDN output norm: RMSNorm(x) * weight * silu(gate) in a single fused kernel on CUDA."""
+    """Gated DeltaNet output norm: RMSNorm(x) * weight * silu(gate) in a single fused kernel on CUDA."""
     if _HAS_TRITON and x.is_cuda and x.shape[-1] <= 4096:
         orig_shape = x.shape
         x2d = x.contiguous().view(-1, orig_shape[-1])

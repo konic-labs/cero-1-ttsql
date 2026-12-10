@@ -1,4 +1,4 @@
-"""Model configuration loader for standalone Cero-1 (Qwen3.5-4B hybrid) inference."""
+"""Model configuration loader for standalone Cero-1 inference (4B hybrid architecture)."""
 
 from __future__ import annotations
 

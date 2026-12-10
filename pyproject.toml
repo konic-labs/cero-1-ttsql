@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cero-1-ttsql"
 version = "0.1.0"
-description = "Lean standalone PyTorch/Triton inference runtime and CLI for Konic Cero-1 text-to-SQL (Qwen3.5-4B hybrid architecture)"
+description = "The CLI and OpenAI-compatible server for Cero-1-ttSQL, Konic's 4B text-to-SQL model"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"

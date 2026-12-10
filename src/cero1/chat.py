@@ -1,7 +1,7 @@
 """OpenAI chat support: the model's own chat template, tool-call parsing and streaming deltas.
 
 Tools are rendered by the model's `chat_template.jinja`, exactly as Hugging Face and vLLM render them.
-The model answers a tool call in the Qwen3.5 XML form, which is parsed back into OpenAI `tool_calls`:
+The model answers a tool call in this XML form, which is parsed back into OpenAI `tool_calls`:
 
     <tool_call>
     <function=NAME>
