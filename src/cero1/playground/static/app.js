@@ -230,6 +230,8 @@ $("file").addEventListener("change", (e) => {
   if (file) openFile(file);
 });
 
+// Check the model server every 30 s while the page is in view; each check is one line in its log.
 refreshStatus();
-setInterval(refreshStatus, 10000);
+setInterval(() => { if (!document.hidden) refreshStatus(); }, 30000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshStatus(); });
 loadDatabases().catch((err) => $("schema").replaceChildren(h("p", { class: "error" }, err.message)));
