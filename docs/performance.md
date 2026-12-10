@@ -6,7 +6,7 @@ Speed and memory of the runtime, as we measured them. Everything ran on one NVID
 
 `cero1 serve` in BF16:
 
-| Prompt tokens | Time to first token | Decode | GPU memory |
+| Prompt tokens | Time to first token | Decode | GPU memory in use (nvidia-smi, server running) |
 |---:|---:|---:|---:|
 | 1,145 | 0.08 s | 138.6 tok/s | 9.2 GB |
 | 8,156 | 0.31 s | 135.4 tok/s | 10.5 GB |
