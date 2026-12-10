@@ -353,9 +353,10 @@ def build_bank(path: Path) -> None:
                 1 if rng.random() < 0.06 else 0,
             )
         )
+    # Invented shop names, so no real company appears next to a fraud alert.
     merchants = (
-        "Migros, A101, BİM, Trendyol, Hepsiburada, Shell, Opet, Starbucks, Simit Sarayı, MediaMarkt, "
-        "Teknosa, IKEA, LC Waikiki, Pegasus, THY, Getir, Yemeksepeti"
+        "Köşe Market, Mahalle Fırını, Yeşil Manav, Liman Akaryakıt, Kıyı Kahve, Ada Kitabevi, Pera Elektronik, "
+        "Atlas Ev Eşyası, Çınar Eczanesi, Bulut Online, Rota Seyahat, Kule Spor, Papatya Çiçekçilik, Vadi Otopark"
     ).split(", ")
     card_of = {}
     for card in cards:
