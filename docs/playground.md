@@ -58,7 +58,7 @@ When the model answers with a query, the playground runs it once right away, so 
 | Bank | A retail bank: branches, customers, accounts, cards, transactions and fraud alerts |
 | Telecom | A mobile operator: tariffs, subscribers, calls, data sessions and payments |
 
-Each comes with four questions to try, two in English and two in Turkish. One of the four is a question its schema cannot answer.
+Each comes with four questions to try, in English and Turkish. One of the four is a question its schema cannot answer.
 
 ## Your own database
 
