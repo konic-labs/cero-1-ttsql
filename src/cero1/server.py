@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -13,9 +14,15 @@ from cero1.chat import ContentStreamer
 from cero1.engine import CeroEngine, GenerationConfig
 
 
-def make_handler(engine: CeroEngine, served_model_name: str | None = None, request_log: str | None = None):
+def make_handler(
+    engine: CeroEngine,
+    served_model_name: str | None = None,
+    request_log: str | None = None,
+    gpu_executor: ThreadPoolExecutor | None = None,
+):
     name = served_model_name or engine.model_fingerprint
     log_lock = threading.Lock()
+    executor = gpu_executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
 
     class CeroRequestHandler(BaseHTTPRequestHandler):
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -55,11 +62,12 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
             try:
                 body = self._read_json()
                 if self.path == "/v1/prime":
-                    state, hit, ms = engine.prime_schema(
+                    state, hit, ms = executor.submit(
+                        engine.prime_schema,
                         body["schema"],
                         dialect=body.get("dialect", "sqlite"),
                         use_disk_cache=bool(body.get("use_disk_cache", True)),
-                    )
+                    ).result()
                     self._send_json(
                         200,
                         {
@@ -76,13 +84,14 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
                         top_p=float(body.get("top_p", 1.0)),
                         comments=bool(body.get("comments", True)),
                     )
-                    res = engine.query(
+                    res = executor.submit(
+                        engine.query,
                         body["schema"],
                         body["question"],
                         dialect=body.get("dialect", "sqlite"),
                         evidence=body.get("evidence", ""),
                         gen_cfg=gcfg,
-                    )
+                    ).result()
                     self._send_json(
                         200,
                         {
@@ -105,13 +114,14 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
                         top_p=float(body.get("top_p", 1.0)),
                         comments=bool(body.get("comments", True)),
                     )
-                    results = engine.query_batch(
+                    results = executor.submit(
+                        engine.query_batch,
                         body["schema"],
                         body["questions"],
                         dialect=body.get("dialect", "sqlite"),
                         evidences=body.get("evidences"),
                         gen_cfg=gcfg,
-                    )
+                    ).result()
                     self._send_json(
                         200,
                         {
@@ -159,7 +169,7 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
                 self._stream(body, kw, t0)
                 return
             try:
-                resp = engine.chat_complete(body["messages"], n=int(body.get("n", 1)), **kw)
+                resp = executor.submit(engine.chat_complete, body["messages"], n=int(body.get("n", 1)), **kw).result()
             except Exception as exc:
                 self._log(body, {"error": str(exc)}, t0)
                 raise
@@ -184,8 +194,7 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
                 finally:
                     tokens.put(None)
 
-            worker = threading.Thread(target=run, daemon=True)
-            worker.start()
+            worker_fut = executor.submit(run)
             cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
             include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
             self.send_response(200)
@@ -234,7 +243,7 @@ def make_handler(engine: CeroEngine, served_model_name: str | None = None, reque
                     delta = streamer.feed(engine._decode(ids))
                     if delta:
                         send(chunk({"content": delta}))
-            worker.join()
+            worker_fut.result()
             if "err" in out:
                 send({"error": {"message": str(out["err"]), "type": "server_error"}})
                 self._log(body, {"error": str(out["err"])}, t0)
@@ -322,7 +331,8 @@ def serve_http(
     served_model_name: str | None = None,
     request_log: str | None = None,
 ) -> None:
-    server = ThreadingHTTPServer((host, port), make_handler(engine, served_model_name, request_log))
+    gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
+    server = ThreadingHTTPServer((host, port), make_handler(engine, served_model_name, request_log, gpu_executor))
     print(f"[cero1] serving on http://{host}:{port} (model={engine.model_fingerprint})", flush=True)
     try:
         server.serve_forever()
@@ -330,4 +340,5 @@ def serve_http(
         pass
     finally:
         server.server_close()
+        gpu_executor.shutdown(wait=True)
         engine.close()

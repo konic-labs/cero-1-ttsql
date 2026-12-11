@@ -457,3 +457,18 @@ def test_ragged_batch_ignores_garbage_in_padding(device: str, monkeypatch: pytes
         return got
 
     assert run(float("nan")) == run(0.0)
+
+
+def test_context_limit_and_evidences_length_enforced() -> None:
+    _, cero_model = _make_paired_models(seed=13)
+    object.__setattr__(cero_model.config, "max_position_embeddings", 32)
+    engine = CeroEngine(cero_model, _SimpleTokenizer(), device="cpu", dtype=torch.float32)
+    try:
+        with pytest.raises(ValueError, match="exceeds the context window"):
+            engine.prime_schema_ids(list(range(40)))
+        with pytest.raises(ValueError, match="exceeds the context window"):
+            engine.query("CREATE TABLE t (a INT);", "Count rows", gen_cfg=GenerationConfig(max_new_tokens=30))
+        with pytest.raises(ValueError, match="evidences length"):
+            engine.query_batch("CREATE TABLE t (a INT);", ["q1", "q2"], evidences=["only one"])
+    finally:
+        engine.close()

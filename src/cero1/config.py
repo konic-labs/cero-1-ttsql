@@ -27,6 +27,7 @@ class Qwen35Config:
     partial_rotary_factor: float = 0.25
     tie_word_embeddings: bool = True
     eos_token_id: int = 248046
+    max_position_embeddings: int = 262144
     layer_types: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -94,6 +95,7 @@ class Qwen35Config:
             partial_rotary_factor=partial,
             tie_word_embeddings=bool(tc.get("tie_word_embeddings", True)),
             eos_token_id=int(eos),
+            max_position_embeddings=int(tc.get("max_position_embeddings", 262144)),
             layer_types=layer_types,
         )
 

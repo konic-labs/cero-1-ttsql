@@ -146,6 +146,7 @@ class CeroEngine:
         quant: str = "none",
         cache_dir: str | Path | None = None,
         idle_unload_s: float = 0.0,
+        use_cuda_graph: bool = True,
     ) -> "CeroEngine":
         root = Path(model_dir)
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -162,6 +163,7 @@ class CeroEngine:
             model_fingerprint=fp,
             cache_dir=cache_dir,
             idle_unload_s=idle_unload_s,
+            use_cuda_graph=use_cuda_graph,
         )
         eng.chat_template = load_chat_template(root)
         return eng
@@ -185,6 +187,17 @@ class CeroEngine:
                 if tid is not None:
                     ids.add(int(tid))
         return ids
+
+    def _sync(self) -> None:
+        if self.target_device.type == "cuda":
+            torch.cuda.synchronize(self.target_device)
+
+    def _check_context_limit(self, prompt_tokens: int, max_new_tokens: int = 0) -> None:
+        limit = int(getattr(self.model.config, "max_position_embeddings", 0) or 262144)
+        if prompt_tokens + max_new_tokens > limit:
+            raise ValueError(
+                f"prompt ({prompt_tokens} tokens) plus max_tokens ({max_new_tokens}) exceeds the context window ({limit})"
+            )
 
     def offload_to_cpu(self) -> None:
         """Move model weights and active primed schema state off GPU VRAM to host RAM."""
@@ -251,8 +264,10 @@ class CeroEngine:
         use_disk_cache: bool = True,
     ) -> tuple[PrimedSchemaState, bool, float]:
         """Prime a schema prefix once (or load from RAM/disk cache). Returns `(state, cache_hit, ms)`."""
+        self._check_context_limit(len(prefix_ids), 0)
         with self._lock:
             self.ensure_loaded()
+            self._sync()
             t0 = time.perf_counter()
             shash = compute_schema_hash(prefix_ids)
 
@@ -286,6 +301,7 @@ class CeroEngine:
 
             self._active_schema_hash = shash
             self._active_primed = primed
+            self._sync()
             return primed, False, (time.perf_counter() - t0) * 1000.0
 
     def prime_schema(
@@ -319,49 +335,54 @@ class CeroEngine:
             max_q = max(len(s) for s in suffix_ids_batch)
             max_priv = max_q + gen_cfg.max_new_tokens + 1
 
-            t_pre = time.perf_counter()
+            self._check_context_limit(primed.prefix_len + max_q, gen_cfg.max_new_tokens)
+            runner: B1CUDAGraphRunner | None = None
             if B == 1 and gen_cfg.temperature <= 0.0 and gen_cfg.max_new_tokens > 1 and max_q > 0:
                 runner = self._get_b1_graph_runner()
-                if runner is not None:
-                    cache = runner.make_prefill_cache(primed, max_priv)
-                    s_tensor = torch.tensor(suffix_ids_batch, dtype=torch.long, device=self.target_device)
-                    h = self.model.forward_hidden(s_tensor, cache, last_only=True)
-                    prefill_ms = (time.perf_counter() - t_pre) * 1000.0
 
-                    t_dec = time.perf_counter()
-                    next_tok = fused_lm_head_sample(
-                        h[:, -1, :],
-                        self.model.lm_head_weight,
-                        temperature=0.0,
-                    )
-                    if not stop_ids:
-                        tok_buf = torch.empty((1, gen_cfg.max_new_tokens), dtype=torch.long, device=self.target_device)
-                        tok_buf[:, 0] = next_tok
-                        runner.arm(cache, next_tok)
-                        for step in range(1, gen_cfg.max_new_tokens):
-                            tok_buf[:, step] = runner.step()
-                        torch.cuda.synchronize()
-                        decode_ms = (time.perf_counter() - t_dec) * 1000.0
-                        self._last_used = time.monotonic()
-                        return tok_buf.tolist(), prefill_ms, decode_ms
+            self._sync()
+            t_pre = time.perf_counter()
+            if runner is not None:
+                cache = runner.make_prefill_cache(primed, max_priv)
+                s_tensor = torch.tensor(suffix_ids_batch, dtype=torch.long, device=self.target_device)
+                h = self.model.forward_hidden(s_tensor, cache, last_only=True)
+                self._sync()
+                prefill_ms = (time.perf_counter() - t_pre) * 1000.0
 
-                    gen_0: list[int] = []
-                    tid = int(next_tok.item())
-                    if tid not in stop_ids:
-                        gen_0.append(tid)
-                        keep_going = True if on_token is None else (on_token(0, tid) is not False)
-                        if keep_going:
-                            runner.arm(cache, next_tok)
-                            for _ in range(1, gen_cfg.max_new_tokens):
-                                tid = int(runner.step().item())
-                                if tid in stop_ids:
-                                    break
-                                gen_0.append(tid)
-                                if on_token is not None and on_token(0, tid) is False:
-                                    break
+                t_dec = time.perf_counter()
+                next_tok = fused_lm_head_sample(
+                    h[:, -1, :],
+                    self.model.lm_head_weight,
+                    temperature=0.0,
+                )
+                if not stop_ids:
+                    tok_buf = torch.empty((1, gen_cfg.max_new_tokens), dtype=torch.long, device=self.target_device)
+                    tok_buf[:, 0] = next_tok
+                    runner.arm(cache, next_tok)
+                    for step in range(1, gen_cfg.max_new_tokens):
+                        tok_buf[:, step] = runner.step()
+                    torch.cuda.synchronize()
                     decode_ms = (time.perf_counter() - t_dec) * 1000.0
                     self._last_used = time.monotonic()
-                    return [gen_0], prefill_ms, decode_ms
+                    return tok_buf.tolist(), prefill_ms, decode_ms
+
+                gen_0: list[int] = []
+                tid = int(next_tok.item())
+                if tid not in stop_ids:
+                    gen_0.append(tid)
+                    keep_going = True if on_token is None else (on_token(0, tid) is not False)
+                    if keep_going:
+                        runner.arm(cache, next_tok)
+                        for _ in range(1, gen_cfg.max_new_tokens):
+                            tid = int(runner.step().item())
+                            if tid in stop_ids:
+                                break
+                            gen_0.append(tid)
+                            if on_token is not None and on_token(0, tid) is False:
+                                break
+                decode_ms = (time.perf_counter() - t_dec) * 1000.0
+                self._last_used = time.monotonic()
+                return [gen_0], prefill_ms, decode_ms
 
             same_len = len({len(s) for s in suffix_ids_batch}) == 1
             if same_len:
@@ -421,6 +442,7 @@ class CeroEngine:
 
                 cache.priv_len = max_q
                 last_h = torch.cat(last_h_list, dim=0)  # [B, D]
+            self._sync()
             prefill_ms = (time.perf_counter() - t_pre) * 1000.0
 
             t_dec = time.perf_counter()
@@ -494,12 +516,17 @@ class CeroEngine:
         gen_cfg: GenerationConfig = GenerationConfig(),
         use_disk_cache: bool = True,
     ) -> list[QueryResult]:
-        primed, hit, prime_ms = self.prime_schema(schema_ddl, dialect=dialect, use_disk_cache=use_disk_cache)
+        if evidences is not None and len(evidences) != len(questions):
+            raise ValueError(f"evidences length ({len(evidences)}) must match questions length ({len(questions)})")
+        prefix_ids = self._encode(format_schema_prefix(schema_ddl, dialect=dialect))
         evs = list(evidences) if evidences is not None else [""] * len(questions)
         suffix_ids = [
             self._encode(format_question_suffix(q, comments=gen_cfg.comments, evidence=ev))
             for q, ev in zip(questions, evs)
         ]
+        max_q = max((len(s) for s in suffix_ids), default=0)
+        self._check_context_limit(len(prefix_ids) + max_q, gen_cfg.max_new_tokens)
+        primed, hit, prime_ms = self.prime_schema_ids(prefix_ids, use_disk_cache=use_disk_cache)
         gen_ids_list, suf_ms, dec_ms = self.generate_from_primed(primed, suffix_ids, gen_cfg=gen_cfg)
         out: list[QueryResult] = []
         for s_ids, g_ids in zip(suffix_ids, gen_ids_list):
@@ -583,11 +610,7 @@ class CeroEngine:
                 prefix_ids, suffix_ids = all_ids[: max(1, len(all_ids) - 1)], all_ids[max(1, len(all_ids) - 1) :]
 
         prompt_tokens = len(prefix_ids) + len(suffix_ids)
-        limit = int(getattr(self.model.config, "max_position_embeddings", 0) or 262144)
-        if prompt_tokens + gen_cfg.max_new_tokens > limit:
-            raise ValueError(
-                f"prompt ({prompt_tokens} tokens) plus max_tokens ({gen_cfg.max_new_tokens}) exceeds the context window ({limit})"
-            )
+        self._check_context_limit(prompt_tokens, gen_cfg.max_new_tokens)
 
         primed, hit, prime_ms = self.prime_schema_ids(prefix_ids, use_disk_cache=use_disk_cache)
         gen_ids_list, suf_ms, dec_ms = self.generate_from_primed(
