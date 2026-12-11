@@ -130,6 +130,9 @@ class CeroEngine:
         self._active_primed: PrimedSchemaState | None = None
         self._b1_graph_runner: B1CUDAGraphRunner | None = None
         self._batched_graph_runners: dict[int, BatchedCUDAGraphRunner] = {}
+        self._batched_conv_pool: dict[int, torch.Tensor] = {}
+        self._batched_gdn_pool: dict[int, torch.Tensor] = {}
+        self._batched_pool_cap: int = 0
         self._prefill_warmed = False
 
         self._stop_watchdog = threading.Event()
@@ -206,6 +209,9 @@ class CeroEngine:
         with self._lock:
             self._b1_graph_runner = None
             self._batched_graph_runners.clear()
+            self._batched_conv_pool.clear()
+            self._batched_gdn_pool.clear()
+            self._batched_pool_cap = 0
             self.model.to("cpu")
             if self._active_primed is not None:
                 self._active_primed = self._active_primed.to("cpu")
@@ -252,11 +258,33 @@ class CeroEngine:
             return None
         runner = self._batched_graph_runners.get(bucket)
         if runner is None:
+            if bucket > self._batched_pool_cap:
+                # Grow the single shared GDN/conv backing pool to `bucket` and drop older
+                # graphs bound to the smaller pool so total pool VRAM never exceeds 1x max bucket.
+                self._batched_graph_runners.clear()
+                self._batched_conv_pool.clear()
+                self._batched_gdn_pool.clear()
+                cfg = self.model.config
+                for i, ltype in enumerate(cfg.layer_types):
+                    if ltype == "linear_attention":
+                        self._batched_conv_pool[i] = torch.zeros(
+                            (bucket, cfg.linear_qkv_dim, cfg.linear_conv_kernel_dim - 1),
+                            device=self.target_device,
+                            dtype=self.dtype,
+                        )
+                        self._batched_gdn_pool[i] = torch.zeros(
+                            (bucket, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim),
+                            device=self.target_device,
+                            dtype=torch.float32,
+                        )
+                self._batched_pool_cap = bucket
             runner = BatchedCUDAGraphRunner(
                 self.model,
                 bucket,
                 device=self.target_device,
                 dtype=self.dtype,
+                conv_pool=self._batched_conv_pool,
+                gdn_pool=self._batched_gdn_pool,
             )
             self._batched_graph_runners[bucket] = runner
         return runner
@@ -304,6 +332,10 @@ class CeroEngine:
         if self._watchdog_thread is not None:
             self._watchdog_thread.join(timeout=2.0)
         self._b1_graph_runner = None
+        self._batched_graph_runners.clear()
+        self._batched_conv_pool.clear()
+        self._batched_gdn_pool.clear()
+        self._batched_pool_cap = 0
 
     @torch.no_grad()
     def prime_schema_ids(
@@ -433,9 +465,16 @@ class CeroEngine:
                 self._last_used = time.monotonic()
                 return [gen_0], prefill_ms, decode_ms
 
-            same_len = len({len(s) for s in suffix_ids_batch}) == 1
-            if same_len:
-                cache = HybridDecodeCache(
+            batched_runner = (
+                self._get_batched_graph_runner(B)
+                if (B >= 2 and gen_cfg.temperature <= 0.0 and gen_cfg.max_new_tokens > 1)
+                else None
+            )
+
+            def _alloc_batch_cache() -> HybridDecodeCache:
+                if batched_runner is not None:
+                    return batched_runner.make_prefill_cache(primed, B, max_priv)
+                return HybridDecodeCache(
                     self.model.config,
                     batch_size=B,
                     max_priv_len=max_priv,
@@ -443,31 +482,23 @@ class CeroEngine:
                     dtype=self.dtype,
                     primed=primed,
                 )
+
+            self._sync()
+            t_pre = time.perf_counter()
+            same_len = len({len(s) for s in suffix_ids_batch}) == 1
+            if same_len:
+                cache = _alloc_batch_cache()
                 s_tensor = torch.tensor(suffix_ids_batch, dtype=torch.long, device=self.target_device)
                 h = self.model.forward_hidden(s_tensor, cache, last_only=True)
                 last_h = h[:, -1, :]  # [B, D]
             elif all(len(s) > 0 for s in suffix_ids_batch) and (B * max_q <= 131072):
                 # Packed varlen ragged suffix prefill: runs all B variable-length suffixes in one
                 # batched forward pass with zero pad tokens in linear/GDN/shared-prefix-attention ops.
-                cache = HybridDecodeCache(
-                    self.model.config,
-                    batch_size=B,
-                    max_priv_len=max_priv,
-                    device=self.target_device,
-                    dtype=self.dtype,
-                    primed=primed,
-                )
+                cache = _alloc_batch_cache()
                 last_h = self.model.forward_hidden_ragged(list(suffix_ids_batch), cache)
             else:
                 # Fallback per-sequence ragged suffix prefill (empty suffixes or extreme length skew).
-                cache = HybridDecodeCache(
-                    self.model.config,
-                    batch_size=B,
-                    max_priv_len=max_priv,
-                    device=self.target_device,
-                    dtype=self.dtype,
-                    primed=primed,
-                )
+                cache = _alloc_batch_cache()
                 cache.priv_valid_mask = torch.zeros((B, max_priv), dtype=torch.bool, device=self.target_device)
                 cache.pos_offsets = torch.empty((B,), dtype=torch.long, device=self.target_device)
                 last_h_list: list[torch.Tensor] = []
@@ -504,12 +535,6 @@ class CeroEngine:
                 last_h = torch.cat(last_h_list, dim=0)  # [B, D]
             self._sync()
             prefill_ms = (time.perf_counter() - t_pre) * 1000.0
-
-            batched_runner = (
-                self._get_batched_graph_runner(B)
-                if (B >= 2 and gen_cfg.temperature <= 0.0 and gen_cfg.max_new_tokens > 1)
-                else None
-            )
 
             t_dec = time.perf_counter()
             generated: list[list[int]] = [[] for _ in range(B)]

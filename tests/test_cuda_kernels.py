@@ -684,3 +684,60 @@ def test_batched_cuda_graph_decode_parity_equal_ragged_and_int8_cuda() -> None:
         assert 4 in eng_graph._batched_graph_runners
         eng_eager.close()
         eng_graph.close()
+
+
+def test_batched_cuda_graph_shared_pool_aliasing_and_close_cuda() -> None:
+    from cero1.config import Qwen35Config
+    from cero1.engine import CeroEngine
+    from cero1.model import CeroQwen35Model
+
+    torch.manual_seed(82)
+    device = torch.device("cuda")
+    cfg = Qwen35Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.25,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention"],
+        eos_token_id=255,
+    )
+    model = CeroQwen35Model(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    model.fuse_projections()
+
+    class _Tok:
+        def encode(self, s: str) -> list[int]:
+            return [ord(c) % 250 for c in s]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ",".join(map(str, ids))
+
+    eng = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, use_cuda_graph=True)
+    primed, _, _ = eng.prime_schema_ids([10 + (i % 60) for i in range(32)], use_disk_cache=False)
+
+    # Capture B=8 first, then B=4: both must alias the single B=8 backing pool (zero extra GDN VRAM).
+    r8 = eng._get_batched_graph_runner(8)
+    r4 = eng._get_batched_graph_runner(4)
+    assert r8 is not None and r4 is not None
+    assert eng._batched_pool_cap == 8
+    assert r4.gdn_states[0].data_ptr() == r8.gdn_states[0].data_ptr()
+    assert r4.conv_states[0].data_ptr() == r8.conv_states[0].data_ptr()
+
+    # Prefill cache must alias the runner's static buffers directly (zero duplication / zero copy).
+    cache = r4.make_prefill_cache(primed, 3, 16)
+    assert cache.gdn_states[0].data_ptr() == r4.gdn_states[0].data_ptr()
+    assert cache.conv_states[0].data_ptr() == r4.conv_states[0].data_ptr()
+
+    eng.close()
+    assert eng._batched_pool_cap == 0
+    assert len(eng._batched_graph_runners) == 0
+    assert len(eng._batched_gdn_pool) == 0
+    assert len(eng._batched_conv_pool) == 0

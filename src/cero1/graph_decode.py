@@ -419,6 +419,8 @@ class BatchedCUDAGraphRunner:
         *,
         device: torch.device,
         dtype: torch.dtype,
+        conv_pool: dict[int, torch.Tensor] | None = None,
+        gdn_pool: dict[int, torch.Tensor] | None = None,
     ) -> None:
         if dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"BatchedCUDAGraphRunner requires bfloat16 or float16, got {dtype}")
@@ -438,21 +440,27 @@ class BatchedCUDAGraphRunner:
         g_q = cfg.num_attention_heads // cfg.num_key_value_heads
         self.total_splits = batched_total_splits(batch_size, g_q)
 
-        # Static GDN states bound into this bucket's CUDA Graph.
+        # Static GDN states bound into this bucket's CUDA Graph (optionally sliced from a shared pool).
         self.conv_states: dict[int, torch.Tensor] = {}
         self.gdn_states: dict[int, torch.Tensor] = {}
         for i, ltype in enumerate(cfg.layer_types):
             if ltype == "linear_attention":
-                self.conv_states[i] = torch.zeros(
-                    (batch_size, cfg.linear_qkv_dim, cfg.linear_conv_kernel_dim - 1),
-                    device=device,
-                    dtype=dtype,
-                )
-                self.gdn_states[i] = torch.zeros(
-                    (batch_size, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim),
-                    device=device,
-                    dtype=torch.float32,
-                )
+                if conv_pool is not None and i in conv_pool:
+                    self.conv_states[i] = conv_pool[i][:batch_size]
+                else:
+                    self.conv_states[i] = torch.zeros(
+                        (batch_size, cfg.linear_qkv_dim, cfg.linear_conv_kernel_dim - 1),
+                        device=device,
+                        dtype=dtype,
+                    )
+                if gdn_pool is not None and i in gdn_pool:
+                    self.gdn_states[i] = gdn_pool[i][:batch_size]
+                else:
+                    self.gdn_states[i] = torch.zeros(
+                        (batch_size, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim),
+                        device=device,
+                        dtype=torch.float32,
+                    )
         self._graph_gdn_cache = _StaticGDNCache(self.conv_states, self.gdn_states)
 
         # Dummy KV & mask buffers for capture / unprimed fallback.
@@ -624,17 +632,77 @@ class BatchedCUDAGraphRunner:
                 self._decode_step_ops()
         torch.cuda.current_stream(self.device).wait_stream(s)
 
+    def make_prefill_cache(
+        self,
+        primed: PrimedSchemaState | None,
+        batch_size: int,
+        max_priv_len: int,
+    ) -> HybridDecodeCache:
+        """Create a batched HybridDecodeCache aliasing this runner's static GDN/conv states (zero copy)."""
+        if batch_size > self.batch_size:
+            raise ValueError(f"batch_size={batch_size} exceeds runner bucket={self.batch_size}")
+        cfg = self.model.config
+        cache = HybridDecodeCache.__new__(HybridDecodeCache)
+        cache.config = cfg
+        cache.batch_size = batch_size
+        cache.max_priv_len = max_priv_len
+        cache.device = self.device
+        cache.dtype = self.dtype
+        cache.prefix_len = primed.prefix_len if primed is not None else 0
+        cache.priv_len = 0
+        cache.priv_valid_mask = None
+        cache.pos_offsets = None
+        cache.shared_k = {}
+        cache.shared_v = {}
+        cache.priv_k = {}
+        cache.priv_v = {}
+        cache.conv_states = {}
+        cache.gdn_states = {}
+
+        for i, ltype in enumerate(cfg.layer_types):
+            if ltype == "linear_attention":
+                cs = self.conv_states[i][:batch_size]
+                gs = self.gdn_states[i][:batch_size]
+                if primed is not None and i in primed.conv_states:
+                    cs.copy_(primed.conv_states[i].to(self.device).expand(batch_size, -1, -1))
+                    gs.copy_(primed.gdn_states[i].to(self.device).expand(batch_size, -1, -1, -1))
+                else:
+                    cs.zero_()
+                    gs.zero_()
+                if batch_size < self.batch_size:
+                    self.conv_states[i][batch_size:].zero_()
+                    self.gdn_states[i][batch_size:].zero_()
+                cache.conv_states[i] = cs
+                cache.gdn_states[i] = gs
+            else:
+                if primed is not None and i in primed.shared_k:
+                    cache.shared_k[i] = primed.shared_k[i].to(self.device)
+                    cache.shared_v[i] = primed.shared_v[i].to(self.device)
+                cache.priv_k[i] = torch.empty(
+                    (batch_size, cfg.num_key_value_heads, max_priv_len, cfg.head_dim),
+                    device=self.device,
+                    dtype=self.dtype,
+                )
+                cache.priv_v[i] = torch.empty(
+                    (batch_size, cfg.num_key_value_heads, max_priv_len, cfg.head_dim),
+                    device=self.device,
+                    dtype=self.dtype,
+                )
+        return cache
+
     def arm(self, cache: HybridDecodeCache, first_tok: torch.Tensor) -> None:
-        """Bind `cache` (batch B <= batch_size) KV/mask pointers and copy GDN states before replay."""
+        """Bind `cache` (batch B <= batch_size) KV/mask pointers and sync GDN states before replay."""
         B = cache.batch_size
         if B > self.batch_size:
             raise ValueError(f"Cache batch_size={B} exceeds runner bucket={self.batch_size}")
         self._armed_refs = []
 
-        # Copy active GDN/conv states into static graph buffers; zero padded rows if B < batch_size.
+        # Skip copy when cache already aliases this runner's static GDN/conv buffers (make_prefill_cache).
         for li in self.conv_states:
-            self.conv_states[li][:B].copy_(cache.conv_states[li])
-            self.gdn_states[li][:B].copy_(cache.gdn_states[li])
+            if cache.conv_states[li].data_ptr() != self.conv_states[li].data_ptr():
+                self.conv_states[li][:B].copy_(cache.conv_states[li])
+            if cache.gdn_states[li].data_ptr() != self.gdn_states[li].data_ptr():
+                self.gdn_states[li][:B].copy_(cache.gdn_states[li])
             if B < self.batch_size:
                 self.conv_states[li][B:].zero_()
                 self.gdn_states[li][B:].zero_()
