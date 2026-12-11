@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Sequence
@@ -12,7 +13,7 @@ from typing import Sequence
 import torch
 
 from cero1.engine import CeroEngine, GenerationConfig
-from cero1.server import serve_http
+from cero1.server import SUPPORTED_DIALECTS, serve_http
 
 
 def _resolve_model(spec: str) -> str:
@@ -24,23 +25,74 @@ def _resolve_model(spec: str) -> str:
         raise SystemExit(f"--model {spec!r}: no such local directory")
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import RepositoryNotFoundError
+    from tqdm.auto import tqdm
 
+    class _Quiet(tqdm):
+        def __init__(self, *args, **kwargs):
+            kwargs["disable"] = True
+            super().__init__(*args, **kwargs)
+
+    patterns = ["*.json", "*.jinja", "*.safetensors", "LICENSE", "README.md"]
     try:
-        return snapshot_download(spec, allow_patterns=["*.json", "*.jinja", "*.safetensors", "LICENSE", "README.md"])
+        cached = snapshot_download(spec, allow_patterns=patterns, local_files_only=True)
+    except Exception:
+        cached = None
+    try:
+        if cached is None:
+            return snapshot_download(spec, allow_patterns=patterns)
+        # Already downloaded: still pick up a newer revision, but without a progress bar on every run.
+        return snapshot_download(spec, allow_patterns=patterns, tqdm_class=_Quiet)
     except RepositoryNotFoundError:
         raise SystemExit(
             f"--model {spec!r}: not a local directory, and no Hugging Face repo by that id is visible to you "
             "(for a private repo, log in with `hf auth login` or set HF_TOKEN)"
         ) from None
+    except Exception:
+        if cached is not None:  # offline or the Hub is unreachable: use the copy we have
+            return cached
+        raise
 
 
 def _read_schema(schema_arg: str) -> str:
-    p = Path(schema_arg)
+    """The schema text, read from a file when the argument names one.
+
+    Anything that is neither an existing file nor looks like DDL (no parenthesis and no line break) is
+    treated as a mistyped path, so a missing file is an error instead of being sent to the model as text.
+    """
+    p = Path(schema_arg).expanduser()
     try:
         is_file = p.is_file()
     except OSError:  # too long to be a path, so it is the schema text itself
         is_file = False
-    return p.read_text(encoding="utf-8") if is_file else schema_arg
+    if is_file:
+        text = p.read_text(encoding="utf-8")
+        if not text.strip():
+            raise SystemExit(f"--schema {schema_arg!r}: the file is empty")
+        return text
+    if "(" not in schema_arg and "\n" not in schema_arg:
+        raise SystemExit(
+            f"--schema {schema_arg!r}: no such file. Pass the path to a file with your CREATE TABLE "
+            "statements, or the statements themselves in quotes."
+        )
+    return schema_arg
+
+
+def _check_device(device: str) -> None:
+    """Fail clearly on --device cuda without a usable GPU; warn when --device auto falls back to the CPU."""
+    if torch.cuda.is_available():
+        return
+    built = f"torch {torch.__version__}" + (f", built for CUDA {torch.version.cuda}" if torch.version.cuda else "")
+    hint = (
+        "If this machine has an NVIDIA GPU, install a torch build that matches its driver "
+        "(see Install in docs/quickstart.md)."
+    )
+    if device == "cuda":
+        raise SystemExit(f"--device cuda: no usable CUDA GPU ({built}). {hint}")
+    if device == "auto":
+        print(
+            f"[cero1] warning: no usable CUDA GPU ({built}); running on the CPU, which is far slower. {hint}",
+            file=sys.stderr,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -53,35 +105,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             required=True,
             help="Local model directory, or a Hugging Face repo id such as konic-labs/cero-1-ttsql",
         )
-        sp.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-        sp.add_argument("--quant", default="none", choices=["none", "int8"])
+        sp.add_argument(
+            "--device",
+            default="auto",
+            choices=["auto", "cuda", "cpu"],
+            help="Where to run: auto uses the GPU when one is usable, else the CPU (default: auto)",
+        )
+        sp.add_argument(
+            "--quant",
+            default="none",
+            choices=["none", "int8"],
+            help="Weights: none for BF16, int8 for 8-bit weights that need less GPU memory (default: none)",
+        )
         sp.add_argument(
             "--cache-dir",
             default=None,
-            help="Optional directory for persistent disk schema cache (disabled unless set)",
+            help="Directory that keeps read schemas on disk, so a later run skips reading them again (off unless set)",
         )
+
+    schema_help = "Path to a file with CREATE TABLE statements, or the statements themselves in quotes"
+    dialect_help = "SQL dialect to write (default: sqlite)"
 
     p_prime = sub.add_parser("prime", help="Read a schema once and save its state in --cache-dir")
     _add_common(p_prime)
-    p_prime.add_argument("--schema", required=True, help="Path to SQL DDL file or inline schema text")
-    p_prime.add_argument("--dialect", default="sqlite", choices=["sqlite", "postgresql", "spark"])
+    p_prime.add_argument("--schema", required=True, help=schema_help)
+    p_prime.add_argument("--dialect", default="sqlite", choices=SUPPORTED_DIALECTS, help=dialect_help)
 
     p_query = sub.add_parser("ask", aliases=["query"], help="Generate SQL for one question against a schema")
     _add_common(p_query)
-    p_query.add_argument("--schema", required=True)
-    p_query.add_argument("--question", required=True)
-    p_query.add_argument("--evidence", default="")
-    p_query.add_argument("--dialect", default="sqlite", choices=["sqlite", "postgresql", "spark"])
-    p_query.add_argument("--max-tokens", type=int, default=512)
-    p_query.add_argument("--temperature", type=float, default=0.0)
-    p_query.add_argument("--no-comments", action="store_true")
-    p_query.add_argument("--json", dest="as_json", action="store_true")
+    p_query.add_argument("--schema", required=True, help=schema_help)
+    p_query.add_argument("--question", required=True, help="The question, in plain language")
+    p_query.add_argument("--evidence", default="", help="Optional hint the question relies on, such as a definition")
+    p_query.add_argument("--dialect", default="sqlite", choices=SUPPORTED_DIALECTS, help=dialect_help)
+    p_query.add_argument("--max-tokens", type=int, default=512, help="Most tokens to generate (default: 512)")
+    p_query.add_argument(
+        "--temperature", type=float, default=0.0, help="Sampling temperature; 0 is greedy, the tested setting (default: 0)"
+    )
+    p_query.add_argument("--no-comments", action="store_true", help="Leave out the comment line above the SQL")
+    p_query.add_argument("--json", dest="as_json", action="store_true", help="Print the answer and timings as JSON")
 
     p_serve = sub.add_parser("serve", help="Run the HTTP server: SQL endpoints and an OpenAI-compatible API, with schema caching")
     _add_common(p_serve)
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8080)
-    p_serve.add_argument("--idle-unload-s", type=float, default=0.0)
+    p_serve.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8080, help="Port to listen on (default: 8080)")
+    p_serve.add_argument(
+        "--idle-unload-s",
+        type=float,
+        default=0.0,
+        help="Move the weights off the GPU after this many idle seconds; 0 keeps them loaded (default: 0)",
+    )
     p_serve.add_argument(
         "--served-model-name", default=None, help="Model id shown by /v1/models (default: weights fingerprint)"
     )
@@ -99,14 +171,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_bench = sub.add_parser("bench", help="Benchmark shared-schema prime-and-fork batched decode throughput")
     _add_common(p_bench)
-    p_bench.add_argument("--schema-tokens", type=int, default=4096)
-    p_bench.add_argument("--question-tokens", type=int, default=32)
-    p_bench.add_argument("--batch-size", type=int, default=16)
-    p_bench.add_argument("--gen-tokens", type=int, default=64)
+    p_bench.add_argument("--schema-tokens", type=int, default=4096, help="Length of the synthetic schema (default: 4096)")
+    p_bench.add_argument("--question-tokens", type=int, default=32, help="Length of each question (default: 32)")
+    p_bench.add_argument("--batch-size", type=int, default=16, help="Questions decoded together (default: 16)")
+    p_bench.add_argument("--gen-tokens", type=int, default=64, help="Tokens generated per question (default: 64)")
     p_bench.add_argument("--disk-cache", action="store_true", help="Benchmark cold disk save vs warm disk cache load")
     p_bench.add_argument("--offload", action="store_true", help="Benchmark idle GPU->CPU offload and reload latency")
 
     args = parser.parse_args(argv)
+    if args.cmd == "prime" and not args.cache_dir:
+        p_prime.error("prime saves the schema state on disk: pass --cache-dir DIR, and the same DIR to ask or serve")
+    schema_text = _read_schema(args.schema) if args.cmd in ("prime", "ask", "query") else None
+    _check_device(args.device)
     engine = CeroEngine.from_pretrained(
         _resolve_model(args.model),
         device=args.device,
@@ -117,7 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.cmd == "prime":
-            state, hit, ms = engine.prime_schema(_read_schema(args.schema), dialect=args.dialect)
+            state, hit, ms = engine.prime_schema(schema_text, dialect=args.dialect)
             print(
                 json.dumps(
                     {
@@ -131,7 +207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.cmd in ("ask", "query"):
             res = engine.query(
-                _read_schema(args.schema),
+                schema_text,
                 args.question,
                 dialect=args.dialect,
                 evidence=args.evidence,
@@ -177,8 +253,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 [600 + ((b * 37 + i) % 500) for i in range(args.question_tokens)] for b in range(args.batch_size)
             ]
             primed, _, prime_ms = engine.prime_schema_ids(prefix_ids, use_disk_cache=False)
-            # Warm up with one short run
-            engine.generate_from_primed(primed, suffix_batch[:1], gen_cfg=GenerationConfig(max_new_tokens=4), eos_id=-1)
+            # Warm up with one short run of the same batch size, so one-time setup (such as capturing the
+            # decode graph for this batch size) stays out of the timings.
+            engine.generate_from_primed(primed, suffix_batch, gen_cfg=GenerationConfig(max_new_tokens=4), eos_id=-1)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
             t0 = time.perf_counter()
