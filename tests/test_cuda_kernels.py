@@ -147,7 +147,16 @@ def test_triton_w8a16_int8_linear_cuda() -> None:
 
     torch.manual_seed(17)
     device = torch.device("cuda")
-    for M, K, N in ((1, 2560, 9216), (4, 2560, 10240), (64, 9216, 2560)):
+    for M, K, N in (
+        (1, 2560, 9216),
+        (1, 9216, 2560),
+        (1, 700, 129),
+        (1, 1300, 37),
+        (1, 128, 64),
+        (1, 250, 37),
+        (4, 2560, 10240),
+        (64, 9216, 2560),
+    ):
         lin = torch.nn.Linear(K, N, bias=False).to(dtype=torch.bfloat16)
         qmod = StockInt8Linear.from_linear(lin).to(device)
         x = torch.randn(M, K, device=device, dtype=torch.bfloat16)
@@ -324,5 +333,196 @@ def test_b1_cuda_graph_decode_parity_multi_schema_cuda() -> None:
         p_g, [[11, 12, 13]], gen_cfg=GenerationConfig(max_new_tokens=20, temperature=0.0), on_token=_stop_after_5
     )
     assert len(seen) == 5 and g_stop[0] == seen
+    eng_eager.close()
+    eng_graph.close()
+
+
+def test_triton_fused_residual_rmsnorm_round_residual_cuda() -> None:
+    torch.manual_seed(61)
+    device = torch.device("cuda")
+    for dtype in (torch.bfloat16, torch.float16):
+        x = torch.randn(4, 2560, device=device, dtype=dtype)
+        r = torch.randn(4, 2560, device=device, dtype=dtype)
+        w = torch.randn(2560, device=device, dtype=dtype) * 0.1
+        h_ref = x + r
+        y_ref = rmsnorm_zero_centered(h_ref, w, 1e-6)
+        h_got, y_got = fused_residual_rmsnorm(x, r, w, 1e-6, round_residual=True)
+        assert torch.equal(h_got, h_ref), f"residual mismatch for {dtype}"
+        assert torch.equal(y_got, y_ref), f"normed mismatch for {dtype}"
+
+
+def test_triton_gdn_decode_step_fused_cuda() -> None:
+    from cero1.kernels.gdn_decode import gdn_decode_step_fused
+
+    torch.manual_seed(62)
+    device = torch.device("cuda")
+    for B in (1, 8):
+        H_k, H_v, D_k, D_v = 16, 32, 128, 128
+        q = torch.randn(B, 1, H_k, D_k, device=device, dtype=torch.bfloat16)
+        k = torch.randn(B, 1, H_k, D_k, device=device, dtype=torch.bfloat16)
+        v = torch.randn(B, 1, H_v, D_v, device=device, dtype=torch.bfloat16)
+        a = torch.randn(B, 1, H_v, device=device, dtype=torch.bfloat16)
+        b = torch.randn(B, 1, H_v, device=device, dtype=torch.bfloat16)
+        a_log = torch.randn(H_v, device=device, dtype=torch.float32)
+        dt_bias = torch.randn(H_v, device=device, dtype=torch.float32)
+
+        s_ref = torch.randn(B, H_v, D_k, D_v, device=device, dtype=torch.float32) * 0.1
+        s_got = s_ref.clone()
+
+        beta = b.sigmoid()
+        g = -a_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+        y_ref = gdn_decode_step(q, k, v, g, beta, s_ref)
+        y_got = gdn_decode_step_fused(q, k, v, a, b, a_log, dt_bias, s_got)
+
+        assert torch.equal(y_got, y_ref), f"output mismatch for B={B}"
+        assert torch.equal(s_got, s_ref), f"state mismatch for B={B}"
+
+
+def test_triton_qk_norm_rope_and_gated_reduce_b1_cuda() -> None:
+    from cero1.kernels.b1_decode_attn import (
+        B1_TOTAL_SPLITS,
+        b1_decode_attention_ptr,
+        qk_norm_rope_write_kv_b1,
+    )
+    from cero1.model import apply_partial_rope
+
+    torch.manual_seed(63)
+    device = torch.device("cuda")
+    H_q, H_kv, D, RDIM = 16, 4, 256, 64
+    scale = 1.0 / math.sqrt(D)
+
+    for dtype in (torch.bfloat16, torch.float16):
+        qkv = torch.randn(1, 1, H_q * 2 * D + 2 * H_kv * D, device=device, dtype=dtype)
+        qw = torch.randn(D, device=device, dtype=dtype) * 0.1
+        kw = torch.randn(D, device=device, dtype=dtype) * 0.1
+        cos = torch.randn(1, 1, 1, RDIM, device=device, dtype=dtype)
+        sin = torch.randn(1, 1, 1, RDIM, device=device, dtype=dtype)
+        cos[..., RDIM // 2 :] = cos[..., : RDIM // 2]
+        sin[..., RDIM // 2 :] = sin[..., : RDIM // 2]
+
+        q_raw, k_raw, v_raw = torch.split(qkv, [H_q * 2 * D, H_kv * D, H_kv * D], dim=-1)
+        q_ref, gate = torch.chunk(q_raw.view(1, 1, H_q, 2 * D), 2, dim=-1)
+        q_ref = rmsnorm_zero_centered(q_ref, qw, 1e-6).transpose(1, 2)
+        k_ref = rmsnorm_zero_centered(k_raw.view(1, 1, H_kv, D), kw, 1e-6).transpose(1, 2)
+        v_ref = v_raw.view(1, 1, H_kv, D).transpose(1, 2)
+        q_ref, k_ref = apply_partial_rope(q_ref, k_ref, cos, sin)
+
+        q_out = torch.empty(1, H_q, 1, D, device=device, dtype=dtype)
+        pk = torch.zeros(1, H_kv, 8, D, device=device, dtype=dtype)
+        pv = torch.zeros(1, H_kv, 8, D, device=device, dtype=dtype)
+        pk_ptrs = torch.tensor([pk.data_ptr()], dtype=torch.int64, device=device)
+        pv_ptrs = torch.tensor([pv.data_ptr()], dtype=torch.int64, device=device)
+        p_stride = torch.tensor([pk.stride(1)], dtype=torch.int64, device=device)
+        slot = torch.tensor([3], dtype=torch.int32, device=device)
+
+        qk_norm_rope_write_kv_b1(
+            qkv,
+            qw,
+            kw,
+            cos,
+            sin,
+            q_out,
+            pk_ptrs,
+            pv_ptrs,
+            p_stride,
+            slot,
+            0,
+            num_heads=H_q,
+            num_kv_heads=H_kv,
+            head_dim=D,
+            rotary_dim=RDIM,
+            eps=1e-6,
+        )
+        assert torch.equal(v_ref[:, :, 0], pv[:, :, 3])
+        if dtype == torch.bfloat16:
+            assert torch.equal(q_out, q_ref)
+            assert torch.equal(pk[:, :, 3], k_ref[:, :, 0])
+        else:
+            assert (q_out.float() - q_ref.float()).abs().max().item() < 1e-2
+            assert (pk[:, :, 3].float() - k_ref[:, :, 0].float()).abs().max().item() < 1e-2
+
+        # Verify vectorized active-split reduce + fused gate across short and long L_s
+        for L_s in (96, 4096):
+            sk = torch.randn(1, H_kv, L_s, D, device=device, dtype=dtype)
+            sv = torch.randn(1, H_kv, L_s, D, device=device, dtype=dtype)
+            sk_ptrs = torch.tensor([sk.data_ptr()], dtype=torch.int64, device=device)
+            sv_ptrs = torch.tensor([sv.data_ptr()], dtype=torch.int64, device=device)
+            s_stride = torch.tensor([sk.stride(1)], dtype=torch.int64, device=device)
+            s_len = torch.tensor([L_s], dtype=torch.int32, device=device)
+            p_len = torch.tensor([4], dtype=torch.int32, device=device)
+            o_part = torch.empty((H_q, B1_TOTAL_SPLITS, D), dtype=torch.float32, device=device)
+            lse_part = torch.empty((H_q, B1_TOTAL_SPLITS), dtype=torch.float32, device=device)
+            out_ungated = torch.empty((1, H_q, 1, D), dtype=dtype, device=device)
+            out_gated = torch.empty((1, H_q, 1, D), dtype=dtype, device=device)
+
+            b1_decode_attention_ptr(
+                q_out, sk_ptrs, sv_ptrs, pk_ptrs, pv_ptrs, s_len, p_len, s_stride, p_stride,
+                scale, o_part, lse_part, out_ungated, 0, H_kv, total_splits=B1_TOTAL_SPLITS,
+            )
+            b1_decode_attention_ptr(
+                q_out, sk_ptrs, sv_ptrs, pk_ptrs, pv_ptrs, s_len, p_len, s_stride, p_stride,
+                scale, o_part, lse_part, out_gated, 0, H_kv, total_splits=B1_TOTAL_SPLITS,
+                gate_src=qkv, gate_stride_h=2 * D, gate_offset=D,
+            )
+            ref_gated = out_ungated.transpose(1, 2).reshape(1, 1, H_q * D) * torch.sigmoid(
+                gate.reshape(1, 1, H_q * D)
+            )
+            got_gated = out_gated.reshape(1, 1, H_q * D)
+            if dtype == torch.bfloat16:
+                assert torch.equal(got_gated, ref_gated), f"gated reduce mismatch at L_s={L_s}"
+            else:
+                assert (got_gated.float() - ref_gated.float()).abs().max().item() < 1e-2
+
+
+def test_b1_cuda_graph_int8_decode_parity_cuda() -> None:
+    from cero1.config import Qwen35Config
+    from cero1.engine import CeroEngine, GenerationConfig
+    from cero1.model import CeroQwen35Model
+
+    torch.manual_seed(64)
+    device = torch.device("cuda")
+    cfg = Qwen35Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.25,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        eos_token_id=255,
+    )
+    model = CeroQwen35Model(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    model.fuse_projections()
+    model.quantize_int8_stock()
+
+    class _Tok:
+        def encode(self, s: str) -> list[int]:
+            return [ord(c) % 250 for c in s]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ",".join(map(str, ids))
+
+    eng_eager = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, quant="int8", use_cuda_graph=False)
+    eng_graph = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, quant="int8", use_cuda_graph=True)
+    eng_graph.warmup_b1_decode_graph()
+    assert eng_graph._b1_graph_runner is not None
+
+    prefix_ids = [20 + (i % 80) for i in range(96)]
+    p_e, _, _ = eng_eager.prime_schema_ids(prefix_ids, use_disk_cache=False)
+    p_g, _, _ = eng_graph.prime_schema_ids(prefix_ids, use_disk_cache=False)
+    e_out, _, _ = eng_eager.generate_from_primed(
+        p_e, [[5, 6, 7, 8, 9]], gen_cfg=GenerationConfig(max_new_tokens=20, temperature=0.0), eos_id=-1
+    )
+    g_out, _, _ = eng_graph.generate_from_primed(
+        p_g, [[5, 6, 7, 8, 9]], gen_cfg=GenerationConfig(max_new_tokens=20, temperature=0.0), eos_id=-1
+    )
+    assert g_out == e_out
     eng_eager.close()
     eng_graph.close()

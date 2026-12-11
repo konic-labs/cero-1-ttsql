@@ -230,6 +230,7 @@ if HAS_TRITON:
         D: tl.constexpr,
         HALF_RDIM: tl.constexpr,
         IS_BF16: tl.constexpr,
+        USE_BF16_ASM: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         offs_d = tl.arange(0, D).to(tl.int64)
@@ -256,7 +257,7 @@ if HAS_TRITON:
 
             dst = Q_out_ptr + pid * D
             tl.store(dst + offs_d, xn, mask=(offs_d >= rdim))
-            if IS_BF16:
+            if USE_BF16_ASM:
                 tl.store(dst + offs_h, _bf16_mul_add(q0, c, -q1, s))
                 tl.store(dst + HALF_RDIM + offs_h, _bf16_mul_add(q1, c, q0, s))
             else:
@@ -295,7 +296,7 @@ if HAS_TRITON:
                 vb_ptr = tl.load(Priv_V_ptrs + layer_ord).to(tl.pointer_type(tl.float16))
 
             tl.store(kb_ptr + dst_off + offs_d, xn, mask=(offs_d >= rdim))
-            if IS_BF16:
+            if USE_BF16_ASM:
                 tl.store(kb_ptr + dst_off + offs_h, _bf16_mul_add(k0, c, -k1, s))
                 tl.store(kb_ptr + dst_off + HALF_RDIM + offs_h, _bf16_mul_add(k1, c, k0, s))
             else:
@@ -402,6 +403,7 @@ def qk_norm_rope_write_kv_b1(
 ) -> torch.Tensor:
     """Fused QK zero-centered RMSNorm + partial RoPE + pointer-table KV write for B=1 decode."""
     is_bf16 = qkv.dtype == torch.bfloat16
+    use_bf16_asm = is_bf16 and torch.cuda.get_device_capability(qkv.device)[0] >= 8
     _qk_norm_rope_write_kv_b1_kernel[(num_heads + num_kv_heads,)](
         qkv.view(-1),
         q_norm_w,
@@ -420,6 +422,7 @@ def qk_norm_rope_write_kv_b1(
         D=head_dim,
         HALF_RDIM=rotary_dim // 2,
         IS_BF16=is_bf16,
+        USE_BF16_ASM=use_bf16_asm,
         num_warps=4,
     )
     return q_out
