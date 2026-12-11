@@ -31,7 +31,7 @@ Decode tokens per second:
 | 16 | 662 | 655 | 569 | 641 |
 | 32 | 1,305 | 1,313 | 1,282 | 1,286 |
 
-The single-question row was measured before single-request decode moved to a CUDA graph. In BF16 with greedy decoding, one request now decodes at about 139 tokens per second, as in the table above. In 8-bit mode, single requests still run without the graph.
+The single-question row was measured before single-request decode moved to a CUDA graph, in both modes. In BF16 with greedy decoding, one request now decodes at about 139 tokens per second, as in the table above.
 
 GPU memory in the same runs:
 
@@ -42,7 +42,7 @@ GPU memory in the same runs:
 | 8-bit | 4K | 5.1 GB | 9.4 GB |
 | 8-bit | 8K | 5.3 GB | 19.1 GB |
 
-Held is what the model and the primed schema keep in use. Peak is the most in use at any point in the run.
+Held is what the model and the primed schema keep in use. Peak is the most in use at any point in the run (PyTorch's own count). It is reached while the schema is read, so it is the same for 1 to 32 questions. These peaks were measured before prefill was split into chunks; the current runtime peaks lower.
 
 ## Shared-prefix attention
 

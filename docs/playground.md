@@ -20,6 +20,14 @@ cero1-playground --open
 
 It prints its address, `http://127.0.0.1:8765/`, and `--open` opens the page in your browser. `python -m cero1.playground` works the same way.
 
+On a remote GPU machine, run both commands there, then forward the port from your own computer and open `http://127.0.0.1:8765/` in your browser:
+
+```bash
+ssh -L 8765:127.0.0.1:8765 you@gpu-machine
+```
+
+Use the same port on both ends: the playground answers only requests addressed to its own port.
+
 Without the model server you can still browse schemas and run SQL. Asking then says the server is not running.
 
 | Option | Default | What it does |
@@ -64,10 +72,10 @@ The model gets the file's own `CREATE TABLE` and `CREATE VIEW` statements as the
 - Every database opens read-only: a `mode=ro` connection, `PRAGMA query_only`, and an authorizer that allows reads only. Writes, `ATTACH`, `PRAGMA` and `VACUUM INTO` are refused.
 - One statement per run, at most 1,000 rows and 15 seconds.
 - The playground listens on 127.0.0.1 only. It answers only requests addressed to 127.0.0.1 or localhost, and refuses requests from other websites.
-- The page loads nothing from the internet. Its fonts, Inter Tight, Geist Mono and Newsreader, ship with it under the SIL Open Font License, with the licence texts beside them.
+- The page loads nothing from the internet. Its fonts, Inter Tight, Geist Mono and Newsreader, ship with it under the SIL Open Font License, with the license texts beside them.
 
 ## Limits
 
 - SQLite only. The CLI and the server cover PostgreSQL and Spark SQL.
 - One model server at a time, set with `--server`.
-- The playground's tests use a stand-in for the model (see [Development](development.md#run-the-tests)). The playground has not yet been run against the real model.
+- The playground's tests use a stand-in for the model (see [Development](development.md#run-the-tests)).

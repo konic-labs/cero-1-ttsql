@@ -19,7 +19,7 @@ cero1 serve --model konic-labs/cero-1-ttsql --port 8080 --served-model-name cero
 
 Every prompt puts the schema before the question. The server reads a schema once, keeps its state on the GPU, and starts each new question from that state, so later questions on the same schema skip the schema entirely. They start answering in 0.04 to 0.42 s, for prompts from 1K to 250K tokens.
 
-The server keeps one schema primed at a time. A question on a different schema replaces it. With `--cache-dir`, replaced schemas are also kept on disk and load back quickly. Requests run on the GPU one at a time; to answer many questions on one schema together, use `/v1/sql/batch`.
+The server keeps one schema primed at a time. A question on a different schema replaces it. With `--cache-dir`, replaced schemas are also kept on disk and load back quickly. Requests run on the GPU one at a time; to answer many questions on one schema together, use `/v1/sql/batch`, or start the server with `--dynamic-batch` to batch greedy requests on the same schema that arrive together.
 
 ## `POST /v1/sql`
 
@@ -133,4 +133,4 @@ Returns `{"status": "ok", "model": "<weights fingerprint>"}`.
 
 ## Errors
 
-A request the server cannot answer gets status 400 with `{"error": "<message>"}`, for example a missing field, or a chat prompt longer than the 262K-token context window. An unknown path gets status 404. During a stream, an error arrives as a final `error` event.
+A request the server cannot answer gets status 400 with `{"error": "<message>"}`, for example a missing field, a dialect other than the three above, or a prompt longer than the 262K-token context window. An unknown path gets status 404, and a failure inside the server gets status 500. During a stream, an error arrives as a final `error` event.

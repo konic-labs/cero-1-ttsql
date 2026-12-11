@@ -33,7 +33,7 @@ The primed state is kept on the GPU and reused for as long as questions arrive o
 
 ## Decoding one request
 
-A single greedy request in BF16 decodes through one CUDA graph: the whole step, from the 32 layers to the choice of the next token, captured once and replayed for every token. Each request's caches are bound to the graph through small tables of pointers, so the same graph serves any schema, at any length up to 250K tokens, with no new capture.
+A single greedy request, in BF16 or 8-bit mode, decodes through one CUDA graph: the whole step, from the 32 layers to the choice of the next token, captured once and replayed for every token. Each request's caches are bound to the graph through small tables of pointers, so the same graph serves any schema, at any length up to 250K tokens, with no new capture.
 
 ## Decoding many questions together
 
@@ -41,6 +41,8 @@ When many questions share a schema, they decode as one batch:
 
 - The DeltaNet layers give each question its own copy of the primed state, which is small and fixed in size.
 - The attention layers use shared-prefix attention, in the style of the Hydragen method. Attention over the schema is computed for all questions at once, reading the schema's keys and values a single time. Attention over each question's own tokens is computed separately. The two parts are then merged exactly, through their log-sum-exp values, so the result is the same as full attention. When the batch is small and the schema long, the shared part is also split along the schema to keep the whole GPU busy.
+
+Greedy batches of 2 to 128 questions decode through CUDA graphs too, one per batch size, captured the first time that size runs. The batch graphs share one buffer for the DeltaNet states, sized for the largest batch so far.
 
 [Performance](performance.md#shared-prefix-attention) shows where this pays off.
 
@@ -58,12 +60,13 @@ The hot paths run as fused Triton kernels, in `src/cero1/kernels/`:
 | `gdn_decode.py` | One full DeltaNet decode step, updating the state in place |
 | `b1_decode_attn.py` | Single-request attention and cache writes, safe to capture in a CUDA graph |
 | `shared_prefix_attn.py` | Shared-prefix attention for batches |
+| `batched_decode_attn.py` | Batch attention and cache writes, safe to capture in a CUDA graph |
 | `lm_head_sampler.py` | The 248K-token output projection together with greedy, top-k and top-p sampling |
 | `int8_linear.py` | 8-bit weight matrix products that never expand the weights back to BF16 in memory |
 
 The model also merges its projections where it can, so that, for example, the query, key and value projections run as one matrix product.
 
-Every kernel has a plain PyTorch version that gives the same result. The tests compare the two, and the PyTorch versions are what run on a machine without a GPU.
+Every kernel has a plain PyTorch version that gives the same result. The tests compare the two, and the PyTorch versions are what run on a machine without a GPU. The kernels that run only inside a CUDA graph are tested against the regular decode path instead.
 
 ## 8-bit mode
 
@@ -75,7 +78,7 @@ With `cero1 serve --idle-unload-s`, a background thread watches for idle time. W
 
 ## The server
 
-The server uses only the Python standard library. It accepts connections in parallel and runs requests on the GPU one at a time. Chat requests are rendered with the model's own `chat_template.jinja`, so a chat prompt is the same text that Hugging Face and vLLM would build.
+The server uses only the Python standard library. It accepts connections in parallel and runs requests on the GPU one at a time, or, with `--dynamic-batch`, decodes greedy requests on the same schema that arrive together as one batch. Chat requests are rendered with the model's own `chat_template.jinja`, so a chat prompt is the same text that Hugging Face and vLLM would build.
 
 ## Good to know
 
@@ -92,7 +95,8 @@ The server uses only the Python standard library. It accepts connections in para
 | `src/cero1/model.py` | The model's layers and weight loading |
 | `src/cero1/config.py` | The model configuration |
 | `src/cero1/cache.py` | The decode cache, the primed state and the disk cache |
-| `src/cero1/graph_decode.py` | The single-request CUDA graph |
+| `src/cero1/graph_decode.py` | The CUDA graphs for single requests and for batches |
+| `src/cero1/batcher.py` | `serve --dynamic-batch`: groups greedy requests on the same schema into batches |
 | `src/cero1/chat.py` | Chat templates, tool-call parsing and streaming |
 | `src/cero1/parse.py` | Splitting a reply into comment, query or refusal |
 | `src/cero1/playground/` | The local web playground: its backend, the sample databases and the page |
