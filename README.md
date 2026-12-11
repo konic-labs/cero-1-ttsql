@@ -51,6 +51,14 @@ curl localhost:8080/v1/sql -H 'Content-Type: application/json' -d '{
 
 Any OpenAI client works too: point it at `http://localhost:8080/v1` and use the model `cero-1-ttsql-4b`.
 
+## Playground
+
+With the server running, `cero1-playground --open` starts a local web page. Pick a sample database or open your own SQLite file, ask in English or Turkish, see the plan and the query, and run it read-only. The [Playground](docs/playground.md) guide has the details.
+
+<p align="center">
+  <img src="docs/assets/cero-1-ttsql-playground.png" alt="The Cero-1-ttSQL playground on the Bank sample database: the question 'For each region, how many premium customers have at least one blocked card?', the model's plan and SQL query, and the five rows it returns" width="100%">
+</p>
+
 ## The model
 
 On 887 held-out questions over databases it never saw, Cero-1-ttSQL scores 74.5%, ahead of Qwen4-35B-A3B, the 35B model that taught it (69.8%). It also knows when to say no: 97% of the questions the schema cannot answer get a right refusal.

@@ -4,6 +4,10 @@ A local web page for trying Cero-1-ttSQL on a database. Pick a sample database o
 
 It runs on your machine only. The page talks to a small backend on 127.0.0.1, and the backend asks a running `cero1 serve`.
 
+<p align="center">
+  <img src="assets/cero-1-ttsql-playground.png" alt="The Cero-1-ttSQL playground on the Bank sample database: the question 'For each region, how many premium customers have at least one blocked card?', the model's plan and SQL query, and the five rows it returns" width="100%">
+</p>
+
 ## Start it
 
 Start the model server in one terminal:
