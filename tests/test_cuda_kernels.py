@@ -615,3 +615,72 @@ def test_packed_ragged_prefill_matches_sequential_cuda() -> None:
                     assert cache_packed.priv_k[li][b_idx, :, q_len:max_q].abs().max().item() == 0.0
                     assert cache_packed.priv_v[li][b_idx, :, q_len:max_q].abs().max().item() == 0.0
     eng.close()
+
+
+def test_batched_cuda_graph_decode_parity_equal_ragged_and_int8_cuda() -> None:
+    from cero1.config import Qwen35Config
+    from cero1.engine import CeroEngine, GenerationConfig
+    from cero1.model import CeroQwen35Model
+
+    torch.manual_seed(81)
+    device = torch.device("cuda")
+    cfg = Qwen35Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.25,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        eos_token_id=255,
+    )
+
+    class _Tok:
+        def encode(self, s: str) -> list[int]:
+            return [ord(c) % 250 for c in s]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ",".join(map(str, ids))
+
+    for quant in ("none", "int8"):
+        model = CeroQwen35Model(cfg).to(device=device, dtype=torch.bfloat16).eval()
+        model.fuse_projections()
+        if quant == "int8":
+            model.quantize_int8_stock()
+
+        eng_eager = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, quant=quant, use_cuda_graph=False)
+        eng_graph = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16, quant=quant, use_cuda_graph=True)
+
+        # 1) Equal-length B=4 across two different schemas (no recapture)
+        for prefix_len in (64, 160):
+            prefix = [20 + (i % 80) for i in range(prefix_len)]
+            p_e, _, _ = eng_eager.prime_schema_ids(prefix, use_disk_cache=False)
+            p_g, _, _ = eng_graph.prime_schema_ids(prefix, use_disk_cache=False)
+            eq_suf = [[5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]]
+            e_out, _, _ = eng_eager.generate_from_primed(
+                p_e, eq_suf, gen_cfg=GenerationConfig(max_new_tokens=16, temperature=0.0), eos_id=-1
+            )
+            g_out, _, _ = eng_graph.generate_from_primed(
+                p_g, eq_suf, gen_cfg=GenerationConfig(max_new_tokens=16, temperature=0.0), eos_id=-1
+            )
+            assert g_out == e_out, f"equal-len mismatch quant={quant} L={prefix_len}: {g_out} != {e_out}"
+
+        # 2) Ragged B=3 (padded into bucket B=4) with priv_valid_mask + pos_offsets + early stop
+        rag_suf = [[5, 6, 7], [8, 9, 10, 11, 12, 13, 14], [15, 16, 17, 18, 19]]
+        e_rag, _, _ = eng_eager.generate_from_primed(
+            p_e, rag_suf, gen_cfg=GenerationConfig(max_new_tokens=16, temperature=0.0), eos_id=-1
+        )
+        g_rag, _, _ = eng_graph.generate_from_primed(
+            p_g, rag_suf, gen_cfg=GenerationConfig(max_new_tokens=16, temperature=0.0), eos_id=-1
+        )
+        assert g_rag == e_rag, f"ragged B=3 mismatch quant={quant}: {g_rag} != {e_rag}"
+        assert 4 in eng_graph._batched_graph_runners
+        eng_eager.close()
+        eng_graph.close()

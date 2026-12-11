@@ -19,7 +19,7 @@ from cero1.cache import (
     compute_model_fingerprint,
     compute_schema_hash,
 )
-from cero1.graph_decode import B1CUDAGraphRunner
+from cero1.graph_decode import B1CUDAGraphRunner, BatchedCUDAGraphRunner, select_batch_bucket
 from cero1.kernels.b1_decode_attn import HAS_TRITON as _HAS_B1_GRAPH_TRITON
 from cero1.kernels.lm_head_sampler import fused_lm_head_sample
 from cero1.model import CeroQwen35Model
@@ -129,6 +129,7 @@ class CeroEngine:
         self._active_schema_hash: str | None = None
         self._active_primed: PrimedSchemaState | None = None
         self._b1_graph_runner: B1CUDAGraphRunner | None = None
+        self._batched_graph_runners: dict[int, BatchedCUDAGraphRunner] = {}
 
         self._stop_watchdog = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
@@ -203,6 +204,7 @@ class CeroEngine:
         """Move model weights and active primed schema state off GPU VRAM to host RAM."""
         with self._lock:
             self._b1_graph_runner = None
+            self._batched_graph_runners.clear()
             self.model.to("cpu")
             if self._active_primed is not None:
                 self._active_primed = self._active_primed.to("cpu")
@@ -227,6 +229,36 @@ class CeroEngine:
                 dtype=self.dtype,
             )
         return self._b1_graph_runner
+
+    def _get_batched_graph_runner(self, batch_size: int) -> BatchedCUDAGraphRunner | None:
+        if (
+            not self.use_cuda_graph
+            or self.target_device.type != "cuda"
+            or self.dtype not in (torch.bfloat16, torch.float16)
+            or self.quant not in ("none", "int8")
+            or not _HAS_B1_GRAPH_TRITON
+        ):
+            return None
+        rdim = self.model.config.rotary_dim
+        if (rdim & (rdim - 1)) != 0:
+            return None
+        # Ensure projections are fused (batched graph kernel reads fused qkv_proj).
+        for layer in self.model.layers:
+            if layer.layer_type != "linear_attention" and layer.mixer.qkv_proj is None:
+                return None
+        bucket = select_batch_bucket(batch_size)
+        if bucket is None:
+            return None
+        runner = self._batched_graph_runners.get(bucket)
+        if runner is None:
+            runner = BatchedCUDAGraphRunner(
+                self.model,
+                bucket,
+                device=self.target_device,
+                dtype=self.dtype,
+            )
+            self._batched_graph_runners[bucket] = runner
+        return runner
 
     def warmup_b1_decode_graph(self) -> None:
         """Pre-capture the single schema-independent B=1 CUDA Graph decode step on GPU."""
@@ -456,6 +488,12 @@ class CeroEngine:
             self._sync()
             prefill_ms = (time.perf_counter() - t_pre) * 1000.0
 
+            batched_runner = (
+                self._get_batched_graph_runner(B)
+                if (B >= 2 and gen_cfg.temperature <= 0.0 and gen_cfg.max_new_tokens > 1)
+                else None
+            )
+
             t_dec = time.perf_counter()
             generated: list[list[int]] = [[] for _ in range(B)]
             finished = [False] * B
@@ -467,6 +505,46 @@ class CeroEngine:
                 top_k=gen_cfg.top_k,
                 top_p=gen_cfg.top_p,
             )
+
+            if batched_runner is not None:
+                if not stop_ids:
+                    tok_buf = torch.empty((B, gen_cfg.max_new_tokens), dtype=torch.long, device=self.target_device)
+                    tok_buf[:, 0] = next_tok
+                    batched_runner.arm(cache, next_tok)
+                    for step in range(1, gen_cfg.max_new_tokens):
+                        tok_buf[:, step] = batched_runner.step()[:B]
+                    self._sync()
+                    batched_runner.release()
+                    decode_ms = (time.perf_counter() - t_dec) * 1000.0
+                    generated = tok_buf.tolist()
+                    self._last_used = time.monotonic()
+                    return generated, prefill_ms, decode_ms
+
+                armed = False
+                for step in range(gen_cfg.max_new_tokens):
+                    tok_list = next_tok.tolist()
+                    all_done = True
+                    for b_idx, tid in enumerate(tok_list):
+                        if not finished[b_idx]:
+                            if tid in stop_ids:
+                                finished[b_idx] = True
+                            else:
+                                generated[b_idx].append(int(tid))
+                                if on_token is not None and on_token(b_idx, int(tid)) is False:
+                                    finished[b_idx] = True
+                                else:
+                                    all_done = False
+                    if all_done or step + 1 >= gen_cfg.max_new_tokens:
+                        break
+                    if not armed:
+                        batched_runner.arm(cache, next_tok)
+                        armed = True
+                    next_tok = batched_runner.step()[:B]
+                self._sync()
+                batched_runner.release()
+                decode_ms = (time.perf_counter() - t_dec) * 1000.0
+                self._last_used = time.monotonic()
+                return generated, prefill_ms, decode_ms
 
             if not stop_ids:
                 # Zero host-sync decode loop (used in fixed-length benchmarks / eos_id=-1).
