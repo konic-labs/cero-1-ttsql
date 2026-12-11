@@ -47,6 +47,7 @@ if _HAS_TRITON:
         N: tl.constexpr,
         eps: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        ROUND_H_DTYPE: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         cols = tl.arange(0, BLOCK_N).to(tl.int64)
@@ -55,6 +56,10 @@ if _HAS_TRITON:
         r = tl.load(R_ptr + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
         h = x + r
         tl.store(H_ptr + row * stride + cols, h, mask=mask)
+        if ROUND_H_DTYPE == 1:
+            h = h.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        elif ROUND_H_DTYPE == 2:
+            h = h.to(tl.float16, fp_downcast_rounding="rtne").to(tl.float32)
         w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         var = tl.sum(h * h, axis=0) / N
         rstd = tl.rsqrt(var + eps)
@@ -183,6 +188,8 @@ def fused_residual_rmsnorm(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    *,
+    round_residual: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused `(h = x + residual, y = rmsnorm_zero_centered(h, weight, eps))` in one memory pass."""
     if _HAS_TRITON and x.is_cuda and x.shape[-1] <= 8192:
@@ -193,8 +200,11 @@ def fused_residual_rmsnorm(
         y2d = torch.empty_like(x2d)
         n = orig_shape[-1]
         block_n = triton.next_power_of_2(n)
+        round_mode = 0
+        if round_residual:
+            round_mode = 1 if x.dtype == torch.bfloat16 else (2 if x.dtype == torch.float16 else 0)
         _fused_res_rmsnorm_zc_kernel[(x2d.shape[0],)](
-            x2d, r2d, weight.contiguous(), h2d, y2d, n, n, eps, BLOCK_N=block_n
+            x2d, r2d, weight.contiguous(), h2d, y2d, n, n, eps, BLOCK_N=block_n, ROUND_H_DTYPE=round_mode
         )
         return h2d.view(orig_shape), y2d.view(orig_shape)
 

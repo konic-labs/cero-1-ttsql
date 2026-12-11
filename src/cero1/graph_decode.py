@@ -14,6 +14,7 @@ from cero1.cache import HybridDecodeCache, PrimedSchemaState
 from cero1.kernels.b1_decode_attn import (
     B1_TOTAL_SPLITS,
     b1_decode_attention_ptr,
+    qk_norm_rope_write_kv_b1,
     write_kv_slot_ptr,
 )
 from cero1.kernels.fused_ops import fused_residual_rmsnorm, rmsnorm_zero_centered
@@ -95,6 +96,11 @@ class B1CUDAGraphRunner:
             dtype=torch.float32,
             device=device,
         )
+        self._q_buf = torch.empty(
+            (1, cfg.num_attention_heads, 1, cfg.head_dim),
+            dtype=dtype,
+            device=device,
+        )
         self._attn_out = torch.empty(
             (1, cfg.num_attention_heads, 1, cfg.head_dim),
             dtype=dtype,
@@ -109,74 +115,128 @@ class B1CUDAGraphRunner:
         m = self.model
         hidden = m.embed_tokens(self.tok_in)
         cos, sin = m.rotary_emb(self.pos_in, hidden.dtype)
+        rdim = m.config.rotary_dim
+        layers = m.layers
+        n_layers = len(layers)
 
-        for layer in m.layers:
-            normed = rmsnorm_zero_centered(hidden, layer.input_layernorm_weight, layer.eps)
+        normed = rmsnorm_zero_centered(hidden, layers[0].input_layernorm_weight, layers[0].eps)
+        for idx, layer in enumerate(layers):
             if layer.layer_type == "linear_attention":
                 mixed = layer.mixer(normed, self._graph_gdn_cache)
             else:
                 attn: GatedAttentionLayer = layer.mixer  # type: ignore[assignment]
                 layer_ord = self._layer_to_ord[attn.layer_idx]
-                if attn.qkv_proj is not None:
-                    qkv = attn.qkv_proj(normed)
-                    q_raw, k_raw, v_raw = torch.split(
-                        qkv, [attn.q_out_dim, attn.kv_out_dim, attn.kv_out_dim], dim=-1
+                if attn.qkv_proj is not None and (rdim & (rdim - 1) == 0):
+                    qkv = attn.qkv_proj(normed).contiguous()
+                    q = qk_norm_rope_write_kv_b1(
+                        qkv,
+                        attn.q_norm_weight,
+                        attn.k_norm_weight,
+                        cos,
+                        sin,
+                        self._q_buf,
+                        self.priv_k_ptrs,
+                        self.priv_v_ptrs,
+                        self.priv_stride_h,
+                        self.priv_slot,
+                        layer_ord,
+                        num_heads=attn.num_heads,
+                        num_kv_heads=attn.num_kv_heads,
+                        head_dim=attn.head_dim,
+                        rotary_dim=rdim,
+                        eps=attn.eps,
                     )
+                    attn_out = b1_decode_attention_ptr(
+                        q,
+                        self.shared_k_ptrs,
+                        self.shared_v_ptrs,
+                        self.priv_k_ptrs,
+                        self.priv_v_ptrs,
+                        self.shared_len,
+                        self.priv_len,
+                        self.shared_stride_h,
+                        self.priv_stride_h,
+                        attn.scaling,
+                        self._o_part,
+                        self._lse_part,
+                        self._attn_out,
+                        layer_ord,
+                        attn.num_kv_heads,
+                        total_splits=self.total_splits,
+                        gate_src=qkv,
+                        gate_stride_h=attn.head_dim * 2,
+                        gate_offset=attn.head_dim,
+                    )
+                    mixed = attn.o_proj(attn_out.reshape(1, 1, attn.num_heads * attn.head_dim))
                 else:
-                    q_raw = attn.q_proj(normed)
-                    k_raw = attn.k_proj(normed)
-                    v_raw = attn.v_proj(normed)
+                    if attn.qkv_proj is not None:
+                        qkv = attn.qkv_proj(normed)
+                        q_raw, k_raw, v_raw = torch.split(
+                            qkv, [attn.q_out_dim, attn.kv_out_dim, attn.kv_out_dim], dim=-1
+                        )
+                    else:
+                        q_raw = attn.q_proj(normed)
+                        k_raw = attn.k_proj(normed)
+                        v_raw = attn.v_proj(normed)
 
-                q_and_gate = q_raw.view(1, 1, attn.num_heads, attn.head_dim * 2)
-                q, gate = torch.chunk(q_and_gate, 2, dim=-1)
-                gate = gate.reshape(1, 1, attn.num_heads * attn.head_dim)
+                    q_and_gate = q_raw.view(1, 1, attn.num_heads, attn.head_dim * 2)
+                    q, gate = torch.chunk(q_and_gate, 2, dim=-1)
+                    gate = gate.reshape(1, 1, attn.num_heads * attn.head_dim)
 
-                q = rmsnorm_zero_centered(q, attn.q_norm_weight, attn.eps).transpose(1, 2)
-                k = rmsnorm_zero_centered(
-                    k_raw.view(1, 1, attn.num_kv_heads, attn.head_dim),
-                    attn.k_norm_weight,
-                    attn.eps,
-                ).transpose(1, 2)
-                v = v_raw.view(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
-                q, k = apply_partial_rope(q, k, cos, sin)
+                    q = rmsnorm_zero_centered(q, attn.q_norm_weight, attn.eps).transpose(1, 2)
+                    k = rmsnorm_zero_centered(
+                        k_raw.view(1, 1, attn.num_kv_heads, attn.head_dim),
+                        attn.k_norm_weight,
+                        attn.eps,
+                    ).transpose(1, 2)
+                    v = v_raw.view(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+                    q, k = apply_partial_rope(q, k, cos, sin)
 
-                write_kv_slot_ptr(
-                    k,
-                    v,
-                    self.priv_k_ptrs,
-                    self.priv_v_ptrs,
-                    self.priv_stride_h,
-                    self.priv_slot,
-                    layer_ord,
-                )
-                attn_out = b1_decode_attention_ptr(
-                    q,
-                    self.shared_k_ptrs,
-                    self.shared_v_ptrs,
-                    self.priv_k_ptrs,
-                    self.priv_v_ptrs,
-                    self.shared_len,
-                    self.priv_len,
-                    self.shared_stride_h,
-                    self.priv_stride_h,
-                    attn.scaling,
-                    self._o_part,
-                    self._lse_part,
-                    self._attn_out,
-                    layer_ord,
-                    attn.num_kv_heads,
-                    total_splits=self.total_splits,
-                )
-                attn_out = attn_out.transpose(1, 2).reshape(1, 1, attn.num_heads * attn.head_dim)
-                mixed = attn.o_proj(attn_out * torch.sigmoid(gate))
+                    write_kv_slot_ptr(
+                        k,
+                        v,
+                        self.priv_k_ptrs,
+                        self.priv_v_ptrs,
+                        self.priv_stride_h,
+                        self.priv_slot,
+                        layer_ord,
+                    )
+                    attn_out = b1_decode_attention_ptr(
+                        q,
+                        self.shared_k_ptrs,
+                        self.shared_v_ptrs,
+                        self.priv_k_ptrs,
+                        self.priv_v_ptrs,
+                        self.shared_len,
+                        self.priv_len,
+                        self.shared_stride_h,
+                        self.priv_stride_h,
+                        attn.scaling,
+                        self._o_part,
+                        self._lse_part,
+                        self._attn_out,
+                        layer_ord,
+                        attn.num_kv_heads,
+                        total_splits=self.total_splits,
+                    )
+                    attn_out = attn_out.transpose(1, 2).reshape(1, 1, attn.num_heads * attn.head_dim)
+                    mixed = attn.o_proj(attn_out * torch.sigmoid(gate))
 
             hidden, post_normed = fused_residual_rmsnorm(
                 mixed, hidden, layer.post_attention_layernorm_weight, layer.eps
             )
-            hidden = hidden + layer.mlp(post_normed)
+            mlp_out = layer.mlp(post_normed)
+            if idx + 1 < n_layers:
+                nxt = layers[idx + 1]
+                hidden, normed = fused_residual_rmsnorm(
+                    mlp_out, hidden, nxt.input_layernorm_weight, nxt.eps, round_residual=True
+                )
+            else:
+                hidden, normed = fused_residual_rmsnorm(
+                    mlp_out, hidden, m.norm_weight, m.config.rms_norm_eps, round_residual=True
+                )
 
-        hidden = rmsnorm_zero_centered(hidden, m.norm_weight, m.config.rms_norm_eps)
-        picked = fused_lm_head_sample(hidden[:, -1, :], m.lm_head_weight, temperature=0.0)
+        picked = fused_lm_head_sample(normed[:, -1, :], m.lm_head_weight, temperature=0.0)
         self.next_tok.copy_(picked)
         self.tok_in.copy_(picked.view(1, 1))
         self.pos_in.add_(1)

@@ -216,7 +216,7 @@ class CeroEngine:
             not self.use_cuda_graph
             or self.target_device.type != "cuda"
             or self.dtype not in (torch.bfloat16, torch.float16)
-            or self.quant != "none"
+            or self.quant not in ("none", "int8")
             or not _HAS_B1_GRAPH_TRITON
         ):
             return None

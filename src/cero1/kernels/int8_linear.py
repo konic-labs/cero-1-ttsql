@@ -34,25 +34,39 @@ if _HAS_TRITON:
         K,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        K_ALIGNED: tl.constexpr,
     ):
         pid_n = tl.program_id(0)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_n = offs_n < N
 
-        acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        # Accumulate in a 2D [BLOCK_N, BLOCK_K] register tile and reduce once after
+        # the K loop to avoid an intra-CTA reduction barrier on every K tile.
+        acc = tl.zeros([BLOCK_N, BLOCK_K], dtype=tl.float32)
         for k in range(0, K, BLOCK_K):
             offs_k = k + tl.arange(0, BLOCK_K)
-            mask_k = offs_k < K
-            x = tl.load(X_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
-            qw = tl.load(
-                QW_ptr + offs_n[:, None] * stride_wn + offs_k[None, :],
-                mask=mask_n[:, None] & mask_k[None, :],
-                other=0,
-            ).to(tl.float32)
-            acc += tl.sum(qw * x[None, :], axis=1)
+            if K_ALIGNED:
+                x = tl.load(X_ptr + offs_k).to(tl.float32)
+                qw = tl.load(
+                    QW_ptr + offs_n[:, None] * stride_wn + offs_k[None, :],
+                    mask=mask_n[:, None],
+                    other=0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                mask_k = offs_k < K
+                x = tl.load(X_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+                qw = tl.load(
+                    QW_ptr + offs_n[:, None] * stride_wn + offs_k[None, :],
+                    mask=mask_n[:, None] & mask_k[None, :],
+                    other=0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            acc += qw * x[None, :]
 
+        sum_acc = tl.sum(acc, axis=1)
         scale = tl.load(Scale_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
-        tl.store(Out_ptr + offs_n, acc * scale, mask=mask_n)
+        tl.store(Out_ptr + offs_n, sum_acc * scale, mask=mask_n)
 
     @triton.jit
     def _w8a16_matmul_kernel(
@@ -128,8 +142,17 @@ def int8_weight_only_linear(
         qw = qweight.contiguous()
         out = torch.empty((M, N), device=x.device, dtype=x.dtype)
         if M == 1:
-            block_n = 16 if N <= 4096 else 32
-            block_k = 128
+            if K >= 512:
+                block_n = 2
+                block_k = 512
+                num_warps = 2
+                num_stages = 3
+            else:
+                block_n = 4
+                block_k = 128
+                num_warps = 4
+                num_stages = 2
+            k_aligned = (K % block_k) == 0
             grid = ((N + block_n - 1) // block_n,)
             _w8a16_gemv_kernel[grid](
                 x2d.view(-1),
@@ -141,7 +164,9 @@ def int8_weight_only_linear(
                 K,
                 BLOCK_N=block_n,
                 BLOCK_K=block_k,
-                num_warps=4,
+                K_ALIGNED=k_aligned,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
             return out.view(*orig_shape[:-1], N)
 

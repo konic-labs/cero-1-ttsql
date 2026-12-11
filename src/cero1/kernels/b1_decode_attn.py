@@ -189,29 +189,155 @@ if HAS_TRITON:
             mask=mask_m,
         )
 
+
+    @triton.jit
+    def _bf16_mul_add(a, b, c, d):
+        # Exact (bf16(a*b) + bf16(c*d)) matching PyTorch BF16 elementwise mul + add without FP32 FMA contraction.
+        p1 = tl.inline_asm_elementwise(
+            "{ .reg .b16 t; cvt.rn.bf16.f32 t, $1; cvt.f32.bf16 $0, t; }",
+            "=f,f",
+            [a * b],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        p2 = tl.inline_asm_elementwise(
+            "{ .reg .b16 t; cvt.rn.bf16.f32 t, $1; cvt.f32.bf16 $0, t; }",
+            "=f,f",
+            [c * d],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        return (p1 + p2).to(tl.bfloat16, fp_downcast_rounding="rtne")
+
+    @triton.jit
+    def _qk_norm_rope_write_kv_b1_kernel(
+        QKV_ptr,            # [H_q * 2 * D + 2 * H_kv * D] contiguous
+        Q_norm_w_ptr,       # [D]
+        K_norm_w_ptr,       # [D]
+        Cos_ptr,            # [RDIM] (first HALF_RDIM used)
+        Sin_ptr,            # [RDIM] (first HALF_RDIM used)
+        Q_out_ptr,          # [H_q, D] contiguous
+        Priv_K_ptrs,        # [N_ATTN] int64
+        Priv_V_ptrs,        # [N_ATTN] int64
+        Priv_stride_h_ptr,  # [1] int64
+        Slot_ptr,           # [1] int32
+        layer_ord,
+        eps: tl.constexpr,
+        H_Q: tl.constexpr,
+        H_KV: tl.constexpr,
+        D: tl.constexpr,
+        HALF_RDIM: tl.constexpr,
+        IS_BF16: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs_d = tl.arange(0, D).to(tl.int64)
+        offs_h = tl.arange(0, HALF_RDIM).to(tl.int64)
+        out_dtype = tl.bfloat16 if IS_BF16 else tl.float16
+        rdim = 2 * HALF_RDIM
+
+        c = tl.load(Cos_ptr + offs_h).to(tl.float32)
+        s = tl.load(Sin_ptr + offs_h).to(tl.float32)
+
+        if pid < H_Q:
+            q_base = pid * (2 * D)
+            x = tl.load(QKV_ptr + q_base + offs_d).to(tl.float32)
+            w = tl.load(Q_norm_w_ptr + offs_d).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / D + eps)
+            xn = (x * rstd * (1.0 + w)).to(out_dtype, fp_downcast_rounding="rtne")
+
+            x0 = tl.load(QKV_ptr + q_base + offs_h).to(tl.float32)
+            w0 = tl.load(Q_norm_w_ptr + offs_h).to(tl.float32)
+            x1 = tl.load(QKV_ptr + q_base + HALF_RDIM + offs_h).to(tl.float32)
+            w1 = tl.load(Q_norm_w_ptr + HALF_RDIM + offs_h).to(tl.float32)
+            q0 = (x0 * rstd * (1.0 + w0)).to(out_dtype, fp_downcast_rounding="rtne").to(tl.float32)
+            q1 = (x1 * rstd * (1.0 + w1)).to(out_dtype, fp_downcast_rounding="rtne").to(tl.float32)
+
+            dst = Q_out_ptr + pid * D
+            tl.store(dst + offs_d, xn, mask=(offs_d >= rdim))
+            if IS_BF16:
+                tl.store(dst + offs_h, _bf16_mul_add(q0, c, -q1, s))
+                tl.store(dst + HALF_RDIM + offs_h, _bf16_mul_add(q1, c, q0, s))
+            else:
+                tl.store(dst + offs_h, (q0 * c - q1 * s).to(out_dtype))
+                tl.store(dst + HALF_RDIM + offs_h, (q1 * c + q0 * s).to(out_dtype))
+        else:
+            h_kv = pid - H_Q
+            q_out_dim = H_Q * (2 * D)
+            kv_out_dim = H_KV * D
+            k_base = q_out_dim + h_kv * D
+            v_base = q_out_dim + kv_out_dim + h_kv * D
+
+            x = tl.load(QKV_ptr + k_base + offs_d).to(tl.float32)
+            w = tl.load(K_norm_w_ptr + offs_d).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / D + eps)
+            xn = (x * rstd * (1.0 + w)).to(out_dtype, fp_downcast_rounding="rtne")
+
+            x0 = tl.load(QKV_ptr + k_base + offs_h).to(tl.float32)
+            w0 = tl.load(K_norm_w_ptr + offs_h).to(tl.float32)
+            x1 = tl.load(QKV_ptr + k_base + HALF_RDIM + offs_h).to(tl.float32)
+            w1 = tl.load(K_norm_w_ptr + HALF_RDIM + offs_h).to(tl.float32)
+            k0 = (x0 * rstd * (1.0 + w0)).to(out_dtype, fp_downcast_rounding="rtne").to(tl.float32)
+            k1 = (x1 * rstd * (1.0 + w1)).to(out_dtype, fp_downcast_rounding="rtne").to(tl.float32)
+
+            v = tl.load(QKV_ptr + v_base + offs_d).to(out_dtype)
+
+            slot = tl.load(Slot_ptr).to(tl.int64)
+            stride_h = tl.load(Priv_stride_h_ptr).to(tl.int64)
+            dst_off = h_kv * stride_h + slot * D
+
+            if IS_BF16:
+                kb_ptr = tl.load(Priv_K_ptrs + layer_ord).to(tl.pointer_type(tl.bfloat16))
+                vb_ptr = tl.load(Priv_V_ptrs + layer_ord).to(tl.pointer_type(tl.bfloat16))
+            else:
+                kb_ptr = tl.load(Priv_K_ptrs + layer_ord).to(tl.pointer_type(tl.float16))
+                vb_ptr = tl.load(Priv_V_ptrs + layer_ord).to(tl.pointer_type(tl.float16))
+
+            tl.store(kb_ptr + dst_off + offs_d, xn, mask=(offs_d >= rdim))
+            if IS_BF16:
+                tl.store(kb_ptr + dst_off + offs_h, _bf16_mul_add(k0, c, -k1, s))
+                tl.store(kb_ptr + dst_off + HALF_RDIM + offs_h, _bf16_mul_add(k1, c, k0, s))
+            else:
+                tl.store(kb_ptr + dst_off + offs_h, (k0 * c - k1 * s).to(out_dtype))
+                tl.store(kb_ptr + dst_off + HALF_RDIM + offs_h, (k1 * c + k0 * s).to(out_dtype))
+            tl.store(vb_ptr + dst_off + offs_d, v)
+
     @triton.jit
     def _b1_decode_reduce_kernel(
-        O_part_ptr,    # [H_q, TOTAL_SPLITS, D] fp32
-        LSE_part_ptr,  # [H_q, TOTAL_SPLITS] fp32
-        Out_ptr,       # [H_q, D]
+        O_part_ptr,      # [H_q, TOTAL_SPLITS, D] fp32
+        LSE_part_ptr,    # [H_q, TOTAL_SPLITS] fp32
+        Shared_len_ptr,  # [1] int32
+        Priv_len_ptr,    # [1] int32
+        Gate_ptr,        # optional [H_q, ...] gate (in qkv at stride_gh with offset gate_off)
+        Out_ptr,         # [H_q, D]
         stride_oph,
         stride_ops,
         stride_lph,
+        stride_gh,
+        gate_off,
         D: tl.constexpr,
+        BLOCK_N: tl.constexpr,
         TOTAL_SPLITS: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+        IS_BF16: tl.constexpr,
     ):
         h = tl.program_id(0).to(tl.int64)
         offs_d = tl.arange(0, D).to(tl.int64)
+        offs_s = tl.arange(0, TOTAL_SPLITS).to(tl.int64)
 
-        m = float("-inf")
-        for s in range(0, TOTAL_SPLITS):
-            ls = tl.load(LSE_part_ptr + h * stride_lph + s)
-            m = tl.maximum(m, ls)
-
+        ls_all = tl.load(LSE_part_ptr + h * stride_lph + offs_s)
+        m = tl.max(ls_all, axis=0)
         safe_m = tl.where(m > float("-inf"), m, 0.0)
+
+        total_len = tl.load(Shared_len_ptr).to(tl.int64) + tl.load(Priv_len_ptr).to(tl.int64)
+        num_blocks = (total_len + BLOCK_N - 1) // BLOCK_N
+        blocks_per_split = tl.maximum((num_blocks + TOTAL_SPLITS - 1) // TOTAL_SPLITS, 1)
+        active_splits = tl.minimum((num_blocks + blocks_per_split - 1) // blocks_per_split, TOTAL_SPLITS)
+
         denom = 0.0
         acc = tl.zeros([D], dtype=tl.float32)
-        for s in range(0, TOTAL_SPLITS):
+        for s in range(0, active_splits):
             ls = tl.load(LSE_part_ptr + h * stride_lph + s)
             if ls > float("-inf"):
                 w = tl.exp(ls - safe_m)
@@ -220,6 +346,11 @@ if HAS_TRITON:
                 acc += w * o_s
 
         out = acc / tl.maximum(denom, 1e-20)
+        if HAS_GATE:
+            out_dtype = tl.bfloat16 if IS_BF16 else tl.float16
+            g = tl.load(Gate_ptr + h * stride_gh + gate_off + offs_d).to(tl.float32)
+            sg = (1.0 / (1.0 + tl.extra.cuda.libdevice.exp(-g))).to(out_dtype, fp_downcast_rounding="rtne").to(tl.float32)
+            out = out.to(out_dtype, fp_downcast_rounding="rtne").to(tl.float32) * sg
         tl.store(Out_ptr + h * D + offs_d, out)
 
 
@@ -250,6 +381,50 @@ def write_kv_slot_ptr(
     )
 
 
+def qk_norm_rope_write_kv_b1(
+    qkv: torch.Tensor,                  # [1, 1, H_q*2*D + 2*H_kv*D] contiguous
+    q_norm_w: torch.Tensor,             # [D]
+    k_norm_w: torch.Tensor,             # [D]
+    cos: torch.Tensor,                  # [1, 1, 1, RDIM]
+    sin: torch.Tensor,                  # [1, 1, 1, RDIM]
+    q_out: torch.Tensor,                # [1, H_q, 1, D] contiguous
+    priv_k_ptrs: torch.Tensor,          # [N_ATTN] int64
+    priv_v_ptrs: torch.Tensor,          # [N_ATTN] int64
+    priv_stride_h_gpu: torch.Tensor,    # [1] int64
+    slot_gpu: torch.Tensor,             # [1] int32
+    layer_ord: int,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float,
+) -> torch.Tensor:
+    """Fused QK zero-centered RMSNorm + partial RoPE + pointer-table KV write for B=1 decode."""
+    is_bf16 = qkv.dtype == torch.bfloat16
+    _qk_norm_rope_write_kv_b1_kernel[(num_heads + num_kv_heads,)](
+        qkv.view(-1),
+        q_norm_w,
+        k_norm_w,
+        cos.view(-1),
+        sin.view(-1),
+        q_out.view(num_heads, head_dim),
+        priv_k_ptrs,
+        priv_v_ptrs,
+        priv_stride_h_gpu,
+        slot_gpu,
+        layer_ord,
+        eps=eps,
+        H_Q=num_heads,
+        H_KV=num_kv_heads,
+        D=head_dim,
+        HALF_RDIM=rotary_dim // 2,
+        IS_BF16=is_bf16,
+        num_warps=4,
+    )
+    return q_out
+
+
 def b1_decode_attention_ptr(
     q: torch.Tensor,                   # [1, H_q, 1, D]
     shared_k_ptrs: torch.Tensor,       # [N_ATTN] int64
@@ -267,6 +442,9 @@ def b1_decode_attention_ptr(
     layer_ord: int,
     num_kv_heads: int,
     total_splits: int = B1_TOTAL_SPLITS,
+    gate_src: torch.Tensor | None = None,
+    gate_stride_h: int = 0,
+    gate_offset: int = 0,
 ) -> torch.Tensor:
     """CUDA-graph-safe B=1 decode attention over pointer-table shared + private KV buffers."""
     H_q, D = q.shape[1], q.shape[3]
@@ -309,15 +487,25 @@ def b1_decode_attention_ptr(
     )
 
     out_2d = out.view(H_q, D)
+    has_gate = gate_src is not None
+    gate_ptr = gate_src.view(-1) if has_gate else out_2d
     _b1_decode_reduce_kernel[(H_q,)](
         o_part,
         lse_part,
+        shared_len_gpu,
+        priv_len_gpu,
+        gate_ptr,
         out_2d,
         o_part.stride(0),
         o_part.stride(1),
         lse_part.stride(0),
+        gate_stride_h,
+        gate_offset,
         D=D,
+        BLOCK_N=block_n,
         TOTAL_SPLITS=total_splits,
+        HAS_GATE=has_gate,
+        IS_BF16=is_bf16,
         num_warps=4,
     )
     return out

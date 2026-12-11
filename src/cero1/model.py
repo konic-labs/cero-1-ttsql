@@ -26,7 +26,7 @@ from cero1.kernels.fused_ops import (
     rmsnorm_gated,
     rmsnorm_zero_centered,
 )
-from cero1.kernels.gdn_decode import gdn_decode_step
+from cero1.kernels.gdn_decode import gdn_decode_step, gdn_decode_step_fused
 from cero1.kernels.int8_linear import int8_weight_only_linear
 from cero1.kernels.shared_prefix_attn import shared_prefix_attention
 
@@ -188,13 +188,12 @@ class GatedDeltaNetLayer(nn.Module):
         k = k.view(B, S, self.num_k_heads, self.head_k_dim)
         v = v.view(B, S, self.num_v_heads, self.head_v_dim)
 
-        beta = b.sigmoid()
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
-
         state = cache.gdn_states[self.layer_idx]
         if S == 1:
-            core_out = gdn_decode_step(q, k, v, g, beta, state)
+            core_out = gdn_decode_step_fused(q, k, v, a, b, self.A_log, self.dt_bias, state)
         else:
+            beta = b.sigmoid()
+            g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
             # Prefill path: use FLA chunk_gated_delta_rule on CUDA if available, else exact step loop.
             used_fla = False
             if q.is_cuda:
