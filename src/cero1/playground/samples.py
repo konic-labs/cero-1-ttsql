@@ -259,7 +259,7 @@ CREATE TABLE transactions (
   account_id INTEGER NOT NULL REFERENCES accounts (account_id),
   card_id INTEGER REFERENCES cards (card_id),
   txn_type TEXT NOT NULL CHECK (txn_type IN ('card_purchase', 'transfer_in', 'transfer_out', 'atm_withdrawal', 'fee', 'interest')),
-  amount REAL NOT NULL,
+  amount REAL NOT NULL, -- negative when money leaves the account
   merchant_name TEXT,
   channel TEXT CHECK (channel IN ('mobile', 'web', 'branch', 'pos', 'atm')),
   booked_at TIMESTAMP NOT NULL
@@ -573,8 +573,8 @@ SAMPLES: tuple[Sample, ...] = (
         about="A Turkish online shop, with Turkish table and column names",
         questions=(
             "2025 yılında kaç sipariş teslim edildi?",
-            "Ciro olarak en çok satan 5 ürün hangisi? İptal edilen siparişleri sayma.",
-            "Which category has the highest return rate?",
+            "İptal edilmemiş siparişlerde en çok ciro yapan 5 ürün hangisi? Ciro adet çarpı birim fiyattır.",
+            "For each category, what share of its order items were returned? Show the highest first.",
             "Which courier company delivered the most orders in 2025?",
         ),
         build=build_magaza,
@@ -584,7 +584,7 @@ SAMPLES: tuple[Sample, ...] = (
         title="Bank",
         about="A retail bank: branches, customers, accounts, cards, transactions and fraud alerts",
         questions=(
-            "Monthly card purchase volume in 2026, split by card kind.",
+            "Total card purchase amount for each month of 2026 and each card kind.",
             "For each region, how many premium customers have at least one blocked card?",
             "Hangi kural kodu en çok doğrulanmış dolandırıcılık uyarısı üretti?",
             "KOBİ müşterilerinin ortalama kredi notu nedir?",
@@ -599,7 +599,7 @@ SAMPLES: tuple[Sample, ...] = (
             "Which 10 subscribers downloaded the most data over 5G in November 2026?",
             "Average call length in minutes for each tariff.",
             "Her tarifede 2026 yılında kaç abone ayrıldı?",
-            "Hangi baz istasyonunda en çok düşen arama var?",
+            "Which cell has the most dropped calls?",
         ),
         build=build_telco,
     ),

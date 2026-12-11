@@ -413,8 +413,13 @@ def main(argv: list[str] | None = None) -> None:
         server = create_server(playground, args.port)
         url = f"http://127.0.0.1:{server.server_address[1]}/"
         print(f"[playground] open {url} (model server: {playground.server_url})", flush=True)
-        if args.open:
-            webbrowser.open(url)
+        if args.open and not webbrowser.open(url):
+            port = server.server_address[1]
+            print(
+                f"[playground] no browser here. On a remote machine, run `ssh -L {port}:127.0.0.1:{port} <this-host>` "
+                f"on your computer, then open {url} there (keep the same port on both ends)",
+                flush=True,
+            )
         try:
             server.serve_forever()
         except KeyboardInterrupt:
