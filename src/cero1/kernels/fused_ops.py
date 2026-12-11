@@ -167,6 +167,57 @@ if _HAS_TRITON:
         tl.store(Out_ptr + b * stride_ob + offs_c, out, mask=mask_c)
 
 
+
+    @triton.jit
+    def _varlen_conv1d_silu_k4_kernel(
+        X_ptr,       # [T, C] contiguous
+        State_ptr,   # [B, C, 3] mutated in-place
+        W_ptr,       # [C, 4] contiguous
+        Cu_ptr,      # [B + 1] int64
+        Out_ptr,     # [T, C] contiguous
+        stride_xt,
+        stride_sb,
+        stride_sc,
+        stride_sk,
+        stride_wc,
+        stride_wk,
+        stride_ot,
+        C,
+        BLOCK_C: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        mask_c = offs_c < C
+
+        start = tl.load(Cu_ptr + b).to(tl.int64)
+        end = tl.load(Cu_ptr + b + 1).to(tl.int64)
+
+        s_base = State_ptr + b * stride_sb + offs_c * stride_sc
+        s0 = tl.load(s_base + 0 * stride_sk, mask=mask_c, other=0.0).to(tl.float32)
+        s1 = tl.load(s_base + 1 * stride_sk, mask=mask_c, other=0.0).to(tl.float32)
+        s2 = tl.load(s_base + 2 * stride_sk, mask=mask_c, other=0.0).to(tl.float32)
+
+        w_base = W_ptr + offs_c * stride_wc
+        w0 = tl.load(w_base + 0 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+        w1 = tl.load(w_base + 1 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+        w2 = tl.load(w_base + 2 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+        w3 = tl.load(w_base + 3 * stride_wk, mask=mask_c, other=0.0).to(tl.float32)
+
+        for t in range(start, end):
+            x_f = tl.load(X_ptr + t * stride_xt + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+            acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x_f
+            out = acc / (1.0 + tl.extra.cuda.libdevice.exp(-acc))
+            tl.store(Out_ptr + t * stride_ot + offs_c, out, mask=mask_c)
+            s0 = s1
+            s1 = s2
+            s2 = x_f
+
+        tl.store(s_base + 0 * stride_sk, s0, mask=mask_c)
+        tl.store(s_base + 1 * stride_sk, s1, mask=mask_c)
+        tl.store(s_base + 2 * stride_sk, s2, mask=mask_c)
+
+
 def rmsnorm_zero_centered(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Zero-centered RMSNorm: ((x / rms(x)) * (1.0 + weight)).to(x.dtype)."""
     if _HAS_TRITON and x.is_cuda and x.shape[-1] <= 8192:
@@ -307,3 +358,63 @@ def conv1d_silu_decode_step(
     w = weight.squeeze(1)  # [C, K]
     acc = (cat.float() * w.float().unsqueeze(0)).sum(dim=-1)
     return F.silu(acc).to(x_bc.dtype)
+
+
+def varlen_conv1d_silu(
+    x_tc: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Packed varlen causal depthwise conv1d + SiLU updating `conv_state` [B, C, K-1] in-place.
+
+    Args:
+      x_tc:       [T, C] packed tokens across B sequences
+      conv_state: [B, C, K-1] updated in-place to each sequence's final K-1 inputs
+      weight:     [C, 1, K] conv1d weights
+      cu_seqlens: [B + 1] int64 cumulative token offsets
+    """
+    T, C = x_tc.shape
+    B = conv_state.shape[0]
+    K = weight.shape[-1]
+    if _HAS_TRITON and x_tc.is_cuda and K == 4 and conv_state.shape[-1] == 3:
+        xc = x_tc.contiguous()
+        w2 = weight[:, 0, :].contiguous()
+        out = torch.empty_like(xc)
+        block_c = 256
+        grid = (B, (C + block_c - 1) // block_c)
+        _varlen_conv1d_silu_k4_kernel[grid](
+            xc,
+            conv_state,
+            w2,
+            cu_seqlens,
+            out,
+            xc.stride(0),
+            conv_state.stride(0),
+            conv_state.stride(1),
+            conv_state.stride(2),
+            w2.stride(0),
+            w2.stride(1),
+            out.stride(0),
+            C,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        return out
+
+    # Exact PyTorch fallback (CPU or K != 4)
+    k_minus_1 = K - 1
+    out = torch.empty_like(x_tc)
+    cu = cu_seqlens.tolist()
+    for b_idx in range(B):
+        s, e = cu[b_idx], cu[b_idx + 1]
+        seq_len = e - s
+        if seq_len <= 0:
+            continue
+        x_bcs = x_tc[s:e].transpose(0, 1).unsqueeze(0)  # [1, C, L]
+        cat = torch.cat([conv_state[b_idx : b_idx + 1], x_bcs], dim=-1)
+        conv_state[b_idx].copy_(cat[0, :, -k_minus_1:])
+        y = F.conv1d(cat.to(weight.dtype), weight, bias=None, padding=0, groups=weight.shape[0])
+        y = F.silu(y[0, :, -seq_len:].float()).to(x_tc.dtype).transpose(0, 1)
+        out[s:e] = y
+    return out

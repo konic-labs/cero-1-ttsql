@@ -526,3 +526,92 @@ def test_b1_cuda_graph_int8_decode_parity_cuda() -> None:
     assert g_out == e_out
     eng_eager.close()
     eng_graph.close()
+
+
+def test_triton_varlen_conv1d_silu_parity_cuda() -> None:
+    from cero1.kernels.fused_ops import varlen_conv1d_silu
+
+    torch.manual_seed(71)
+    device = torch.device("cuda")
+    lens = [1, 7, 17, 31, 9, 45, 64]
+    B, C, K = len(lens), 8192, 4
+    cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0).tolist()), device=device, dtype=torch.long)
+    T = int(cu[-1].item())
+
+    x = torch.randn(T, C, device=device, dtype=torch.bfloat16)
+    st_tri = torch.randn(B, C, K - 1, device=device, dtype=torch.bfloat16)
+    st_ref = st_tri.clone()
+    w = torch.randn(C, 1, K, device=device, dtype=torch.bfloat16)
+
+    out_tri = varlen_conv1d_silu(x, st_tri, w, cu)
+    out_ref = torch.empty_like(x)
+    for i in range(B):
+        s, e = int(cu[i]), int(cu[i + 1])
+        xb = x[s:e].transpose(0, 1).unsqueeze(0)
+        cat = torch.cat([st_ref[i : i + 1], xb], dim=-1)
+        st_ref[i].copy_(cat[0, :, -(K - 1) :])
+        y = F.conv1d(cat.float(), w.float(), padding=0, groups=C)
+        out_ref[s:e] = F.silu(y[0, :, -(e - s) :].float()).to(x.dtype).transpose(0, 1)
+
+    torch.testing.assert_close(out_tri.float(), out_ref.float(), atol=5e-2, rtol=1e-2)
+    assert torch.equal(st_tri, st_ref)
+
+
+def test_packed_ragged_prefill_matches_sequential_cuda() -> None:
+    from cero1.cache import HybridDecodeCache
+    from cero1.config import Qwen35Config
+    from cero1.engine import CeroEngine
+    from cero1.model import CeroQwen35Model
+
+    torch.manual_seed(72)
+    device = torch.device("cuda")
+    cfg = Qwen35Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        partial_rotary_factor=0.25,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention", "linear_attention", "full_attention"],
+        eos_token_id=255,
+    )
+    model = CeroQwen35Model(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    model.fuse_projections()
+
+    class _Tok:
+        def encode(self, s: str) -> list[int]:
+            return [ord(c) % 250 for c in s]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return ",".join(map(str, ids))
+
+    eng = CeroEngine(model, _Tok(), device=device, dtype=torch.bfloat16)
+    primed, _, _ = eng.prime_schema_ids([10 + (i % 60) for i in range(64)], use_disk_cache=False)
+    suffixes = [[5, 6, 7], [8, 9, 10, 11, 12, 13, 14], [15], [16, 17, 18, 19, 20]]
+    max_q = max(len(s) for s in suffixes)
+
+    cache_packed = HybridDecodeCache(cfg, len(suffixes), max_q + 4, device, torch.bfloat16, primed=primed)
+    last_h_packed = model.forward_hidden_ragged(suffixes, cache_packed)
+
+    for b_idx, s_ids in enumerate(suffixes):
+        sub_cache = HybridDecodeCache(cfg, 1, len(s_ids), device, torch.bfloat16, primed=primed)
+        sub_h = model.forward_hidden(torch.tensor([s_ids], dtype=torch.long, device=device), sub_cache, last_only=True)
+        assert (last_h_packed[b_idx].float() - sub_h[0, -1].float()).abs().max().item() < 5e-2
+        for li, lt in enumerate(cfg.layer_types):
+            if lt == "linear_attention":
+                assert (cache_packed.conv_states[li][b_idx].float() - sub_cache.conv_states[li][0].float()).abs().max().item() < 5e-2
+                assert (cache_packed.gdn_states[li][b_idx] - sub_cache.gdn_states[li][0]).abs().max().item() < 5e-3
+            else:
+                q_len = len(s_ids)
+                assert (cache_packed.priv_k[li][b_idx, :, :q_len].float() - sub_cache.priv_k[li][0].float()).abs().max().item() < 5e-2
+                if q_len < max_q:
+                    assert cache_packed.priv_k[li][b_idx, :, q_len:max_q].abs().max().item() == 0.0
+                    assert cache_packed.priv_v[li][b_idx, :, q_len:max_q].abs().max().item() == 0.0
+    eng.close()

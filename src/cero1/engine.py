@@ -397,9 +397,20 @@ class CeroEngine:
                 s_tensor = torch.tensor(suffix_ids_batch, dtype=torch.long, device=self.target_device)
                 h = self.model.forward_hidden(s_tensor, cache, last_only=True)
                 last_h = h[:, -1, :]  # [B, D]
+            elif all(len(s) > 0 for s in suffix_ids_batch) and (B * max_q <= 131072):
+                # Packed varlen ragged suffix prefill: runs all B variable-length suffixes in one
+                # batched forward pass with zero pad tokens in linear/GDN/shared-prefix-attention ops.
+                cache = HybridDecodeCache(
+                    self.model.config,
+                    batch_size=B,
+                    max_priv_len=max_priv,
+                    device=self.target_device,
+                    dtype=self.dtype,
+                    primed=primed,
+                )
+                last_h = self.model.forward_hidden_ragged(list(suffix_ids_batch), cache)
             else:
-                # Exact ragged suffix prefill: each short question suffix runs cleanly with zero pad tokens
-                # reusing zero-copy shared schema KV, then merges into one Hydragen decode cache.
+                # Fallback per-sequence ragged suffix prefill (empty suffixes or extreme length skew).
                 cache = HybridDecodeCache(
                     self.model.config,
                     batch_size=B,

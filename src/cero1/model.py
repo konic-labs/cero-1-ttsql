@@ -25,10 +25,15 @@ from cero1.kernels.fused_ops import (
     fused_swiglu_pair,
     rmsnorm_gated,
     rmsnorm_zero_centered,
+    varlen_conv1d_silu,
 )
 from cero1.kernels.gdn_decode import gdn_decode_step, gdn_decode_step_fused
 from cero1.kernels.int8_linear import int8_weight_only_linear
-from cero1.kernels.shared_prefix_attn import shared_prefix_attention
+from cero1.kernels.shared_prefix_attn import (
+    _private_suffix_pass,
+    _shared_prefix_pass,
+    shared_prefix_attention,
+)
 
 
 _SLOW_PREFILL_WARNED = False
@@ -236,6 +241,80 @@ class GatedDeltaNetLayer(nn.Module):
         return self.out_proj(normed.view(B, S, self.value_dim))
 
 
+    def forward_ragged(
+        self,
+        hidden_states: torch.Tensor,  # [1, T, D]
+        cache: HybridDecodeCache,
+        cu_seqlens: torch.Tensor,     # [B + 1] int64
+    ) -> torch.Tensor:
+        T = hidden_states.shape[1]
+        if self.in_proj_all is not None:
+            proj = self.in_proj_all(hidden_states)
+            qkv_t, z_t, b, a = torch.split(
+                proj, [self.qkv_dim, self.value_dim, self.num_v_heads, self.num_v_heads], dim=-1
+            )
+            z = z_t.view(1, T, self.num_v_heads, self.head_v_dim)
+        else:
+            qkv_t = self.in_proj_qkv(hidden_states)
+            z = self.in_proj_z(hidden_states).view(1, T, self.num_v_heads, self.head_v_dim)
+            b = self.in_proj_b(hidden_states)
+            a = self.in_proj_a(hidden_states)
+
+        qkv = varlen_conv1d_silu(
+            qkv_t[0], cache.conv_states[self.layer_idx], self.conv1d.weight, cu_seqlens
+        ).unsqueeze(0)
+        q, k, v = torch.split(qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        q = q.view(1, T, self.num_k_heads, self.head_k_dim)
+        k = k.view(1, T, self.num_k_heads, self.head_k_dim)
+        v = v.view(1, T, self.num_v_heads, self.head_v_dim)
+
+        beta = b.sigmoid()
+        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
+
+        state = cache.gdn_states[self.layer_idx]
+        used_fla = False
+        if q.is_cuda:
+            try:
+                from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+                core_out, final_state = chunk_gated_delta_rule(
+                    q,
+                    k,
+                    v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state,
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                state.copy_(final_state.to(torch.float32))
+                used_fla = True
+            except Exception as e:
+                used_fla = False
+                _warn_slow_prefill(e)
+        if not used_fla:
+            cu = cu_seqlens.tolist()
+            core_out = torch.empty((1, T, self.num_v_heads, self.head_v_dim), device=q.device, dtype=q.dtype)
+            for b_idx in range(len(cu) - 1):
+                s0, s1 = cu[b_idx], cu[b_idx + 1]
+                st_b = state[b_idx : b_idx + 1]
+                for t in range(s0, s1):
+                    core_out[:, t : t + 1] = gdn_decode_step(
+                        q[:, t : t + 1],
+                        k[:, t : t + 1],
+                        v[:, t : t + 1],
+                        g[:, t : t + 1],
+                        beta[:, t : t + 1],
+                        st_b,
+                    )
+
+        normed = rmsnorm_gated(
+            core_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim), self.norm_weight, self.eps
+        )
+        return self.out_proj(normed.view(1, T, self.value_dim))
+
+
 class GatedAttentionLayer(nn.Module):
     def __init__(self, config: Qwen35Config, layer_idx: int) -> None:
         super().__init__()
@@ -317,6 +396,75 @@ class GatedAttentionLayer(nn.Module):
         return self.o_proj(attn_out)
 
 
+    def forward_ragged(
+        self,
+        hidden_states: torch.Tensor,  # [1, T, D]
+        cos: torch.Tensor,            # [1, 1, T, RDIM]
+        sin: torch.Tensor,            # [1, 1, T, RDIM]
+        cache: HybridDecodeCache,
+        tok_b: torch.Tensor,          # [T] int64
+        tok_p: torch.Tensor,          # [T] int64
+        max_q: int,
+        valid_q_mask: torch.Tensor,   # [B, max_q] bool
+    ) -> torch.Tensor:
+        T = hidden_states.shape[1]
+        B = cache.batch_size
+        if self.qkv_proj is not None:
+            qkv = self.qkv_proj(hidden_states)
+            q_raw, k_raw, v_raw = torch.split(qkv, [self.q_out_dim, self.kv_out_dim, self.kv_out_dim], dim=-1)
+        else:
+            q_raw = self.q_proj(hidden_states)
+            k_raw = self.k_proj(hidden_states)
+            v_raw = self.v_proj(hidden_states)
+
+        q_and_gate = q_raw.view(1, T, self.num_heads, self.head_dim * 2)
+        q, gate = torch.chunk(q_and_gate, 2, dim=-1)
+        gate = gate.reshape(1, T, self.num_heads * self.head_dim)
+
+        q = rmsnorm_zero_centered(q, self.q_norm_weight, self.eps).transpose(1, 2)  # [1, H_q, T, D]
+        k = rmsnorm_zero_centered(
+            k_raw.view(1, T, self.num_kv_heads, self.head_dim),
+            self.k_norm_weight,
+            self.eps,
+        ).transpose(1, 2)  # [1, H_kv, T, D]
+        v = v_raw.view(1, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q, k = apply_partial_rope(q, k, cos, sin)
+
+        # Zero padding slots [q_len:max_q] before scattering valid private K/V tokens.
+        pk = cache.priv_k[self.layer_idx][:, :, :max_q, :]
+        pv = cache.priv_v[self.layer_idx][:, :, :max_q, :]
+        pk.zero_()
+        pv.zero_()
+        pk[tok_b, :, tok_p, :] = k[0].transpose(0, 1)
+        pv[tok_b, :, tok_p, :] = v[0].transpose(0, 1)
+
+        # Private suffix causal attention over padded [B, H_q, max_q, D] (tiny max_q)
+        q_pad = torch.zeros((B, self.num_heads, max_q, self.head_dim), device=q.device, dtype=q.dtype)
+        q_pad[tok_b, :, tok_p, :] = q[0].transpose(0, 1)
+        o_p_pad, lse_p_pad = _private_suffix_pass(
+            q_pad, pk, pv, self.scaling, causal=True, priv_valid_mask=valid_q_mask
+        )
+        o_p = o_p_pad[tok_b, :, tok_p, :].transpose(0, 1).unsqueeze(0)  # [1, H_q, T, D] fp32
+        lse_p = lse_p_pad[tok_b, :, tok_p].transpose(0, 1).unsqueeze(0)  # [1, H_q, T] fp32
+
+        k_shared = cache.shared_k.get(self.layer_idx)
+        v_shared = cache.shared_v.get(self.layer_idx)
+        if k_shared is not None and v_shared is not None and k_shared.shape[2] > 0:
+            # Stream shared schema KV once across all T packed tokens from all B sequences.
+            o_s, lse_s = _shared_prefix_pass(q, k_shared, v_shared, self.scaling)
+            m = torch.maximum(lse_s, lse_p)
+            w_s = torch.exp(lse_s - m)
+            w_p = torch.exp(lse_p - m)
+            attn_out = ((w_s.unsqueeze(-1) * o_s + w_p.unsqueeze(-1) * o_p) / (w_s + w_p).unsqueeze(-1)).to(q.dtype)
+        else:
+            attn_out = o_p.to(q.dtype)
+
+        attn_out = attn_out.transpose(1, 2).reshape(1, T, self.num_heads * self.head_dim)
+        attn_out = attn_out * torch.sigmoid(gate)
+        return self.o_proj(attn_out)
+
+
 class SwiGLUMLP(nn.Module):
     def __init__(self, config: Qwen35Config) -> None:
         super().__init__()
@@ -367,6 +515,29 @@ class DecoderBlock(nn.Module):
             mixed = self.mixer(normed, cache)
         else:
             mixed = self.mixer(normed, cos, sin, cache)
+        hidden_states, post_normed = fused_residual_rmsnorm(
+            mixed, hidden_states, self.post_attention_layernorm_weight, self.eps
+        )
+        return hidden_states + self.mlp(post_normed)
+
+
+    def forward_ragged(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache: HybridDecodeCache,
+        cu_seqlens: torch.Tensor,
+        tok_b: torch.Tensor,
+        tok_p: torch.Tensor,
+        max_q: int,
+        valid_q_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        normed = rmsnorm_zero_centered(hidden_states, self.input_layernorm_weight, self.eps)
+        if self.layer_type == "linear_attention":
+            mixed = self.mixer.forward_ragged(normed, cache, cu_seqlens)
+        else:
+            mixed = self.mixer.forward_ragged(normed, cos, sin, cache, tok_b, tok_p, max_q, valid_q_mask)
         hidden_states, post_normed = fused_residual_rmsnorm(
             mixed, hidden_states, self.post_attention_layernorm_weight, self.eps
         )
@@ -438,6 +609,60 @@ class CeroQwen35Model(nn.Module):
         for layer in self.layers:
             layer.mixer.fuse_projections()
             layer.mlp.fuse_projections()
+
+    @torch.no_grad()
+    def forward_hidden_ragged(
+        self,
+        suffix_ids_batch: list[list[int]] | tuple[list[int], ...],
+        cache: HybridDecodeCache,
+    ) -> torch.Tensor:
+        """Packed varlen prefill for B ragged question suffixes sharing one primed cache.
+
+        Populates `cache.conv_states`, `cache.gdn_states`, `cache.priv_k/v`, `cache.priv_valid_mask`,
+        `cache.pos_offsets`, and `cache.priv_len = max_q`, returning final-token hidden states `[B, D]`.
+        """
+        B = len(suffix_ids_batch)
+        lengths = [len(s) for s in suffix_ids_batch]
+        max_q = max(lengths)
+        device = cache.device
+        prefix_len = cache.prefix_len
+
+        cu_list = [0]
+        flat_ids_list: list[int] = []
+        flat_pos_list: list[int] = []
+        tok_b_list: list[int] = []
+        tok_p_list: list[int] = []
+        for b_idx, s_ids in enumerate(suffix_ids_batch):
+            q_len = len(s_ids)
+            cu_list.append(cu_list[-1] + q_len)
+            flat_ids_list.extend(s_ids)
+            flat_pos_list.extend(range(prefix_len, prefix_len + q_len))
+            tok_b_list.extend([b_idx] * q_len)
+            tok_p_list.extend(range(q_len))
+
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.long, device=device)
+        flat_ids = torch.tensor(flat_ids_list, dtype=torch.long, device=device).unsqueeze(0)
+        flat_pos = torch.tensor(flat_pos_list, dtype=torch.long, device=device).unsqueeze(0)
+        tok_b = torch.tensor(tok_b_list, dtype=torch.long, device=device)
+        tok_p = torch.tensor(tok_p_list, dtype=torch.long, device=device)
+        last_tok_idx = cu_seqlens[1:] - 1
+
+        lens_t = torch.tensor(lengths, dtype=torch.long, device=device)
+        valid_q_mask = torch.arange(max_q, device=device).unsqueeze(0) < lens_t.unsqueeze(1)
+        cache.priv_valid_mask = torch.zeros((B, cache.max_priv_len), dtype=torch.bool, device=device)
+        cache.priv_valid_mask[:, :max_q] = valid_q_mask
+        cache.pos_offsets = prefix_len + lens_t
+
+        hidden = self.embed_tokens(flat_ids)
+        cos, sin = self.rotary_emb(flat_pos, hidden.dtype)
+        for layer in self.layers:
+            hidden = layer.forward_ragged(
+                hidden, cos, sin, cache, cu_seqlens, tok_b, tok_p, max_q, valid_q_mask
+            )
+
+        cache.priv_len = max_q
+        last_h = hidden[:, last_tok_idx, :]
+        return rmsnorm_zero_centered(last_h, self.norm_weight, self.config.rms_norm_eps)[0]
 
     @staticmethod
     def _quantize_block_int8(layer: DecoderBlock) -> None:
