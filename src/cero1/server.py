@@ -14,6 +14,53 @@ from cero1.batcher import DynamicBatcher
 from cero1.chat import ContentStreamer
 from cero1.engine import CeroEngine, GenerationConfig
 
+SUPPORTED_DIALECTS = ("sqlite", "postgresql", "spark")
+
+
+class BadRequest(ValueError):
+    """A request the server refuses with 400 and a message that names the problem."""
+
+
+def _text(body: dict[str, Any], key: str) -> str:
+    if key not in body:
+        raise BadRequest(f"missing required field '{key}'")
+    value = body[key]
+    if not isinstance(value, str) or not value.strip():
+        raise BadRequest(f"'{key}' must be a non-empty string")
+    return value
+
+
+def _text_list(body: dict[str, Any], key: str) -> list[str]:
+    if key not in body:
+        raise BadRequest(f"missing required field '{key}'")
+    value = body[key]
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
+        raise BadRequest(f"'{key}' must be a non-empty list of non-empty strings")
+    return value
+
+
+def _dialect(body: dict[str, Any]) -> str:
+    dialect = body.get("dialect", "sqlite")
+    if dialect not in SUPPORTED_DIALECTS:
+        raise BadRequest(f"unsupported dialect {dialect!r}; use one of: {', '.join(SUPPORTED_DIALECTS)}")
+    return dialect
+
+
+def _evidences(body: dict[str, Any], n_questions: int) -> list[str] | None:
+    evs = body.get("evidences")
+    if evs is None:
+        return None
+    if not isinstance(evs, list) or len(evs) != n_questions or not all(e is None or isinstance(e, str) for e in evs):
+        raise BadRequest(f"'evidences' must be a list of {n_questions} strings (or nulls), one per question")
+    return [e or "" for e in evs]
+
+
+class _Server(ThreadingHTTPServer):
+    # socketserver's default listen backlog is 5: a burst of new connections (for example 32 clients at
+    # once) overflowed it and clients saw "connection reset by peer".
+    request_queue_size = 1024
+    daemon_threads = True
+
 
 def make_handler(
     engine: CeroEngine,
@@ -44,7 +91,13 @@ def make_handler(
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise BadRequest("request body is not valid JSON") from None
+            if not isinstance(body, dict):
+                raise BadRequest("request body must be a JSON object")
+            return body
 
         def do_GET(self) -> None:
             if self.path == "/health":
@@ -72,8 +125,8 @@ def make_handler(
                 if self.path == "/v1/prime":
                     state, hit, ms = executor.submit(
                         engine.prime_schema,
-                        body["schema"],
-                        dialect=body.get("dialect", "sqlite"),
+                        _text(body, "schema"),
+                        dialect=_dialect(body),
                         use_disk_cache=bool(body.get("use_disk_cache", True)),
                     ).result()
                     self._send_json(
@@ -92,20 +145,21 @@ def make_handler(
                         top_p=float(body.get("top_p", 1.0)),
                         comments=bool(body.get("comments", True)),
                     )
+                    schema, question, dialect = _text(body, "schema"), _text(body, "question"), _dialect(body)
                     if batcher is not None:
                         res = batcher.submit_query(
-                            body["schema"],
-                            body["question"],
-                            dialect=body.get("dialect", "sqlite"),
+                            schema,
+                            question,
+                            dialect=dialect,
                             evidence=body.get("evidence", ""),
                             gen_cfg=gcfg,
                         ).result()
                     else:
                         res = executor.submit(
                             engine.query,
-                            body["schema"],
-                            body["question"],
-                            dialect=body.get("dialect", "sqlite"),
+                            schema,
+                            question,
+                            dialect=dialect,
                             evidence=body.get("evidence", ""),
                             gen_cfg=gcfg,
                         ).result()
@@ -131,12 +185,14 @@ def make_handler(
                         top_p=float(body.get("top_p", 1.0)),
                         comments=bool(body.get("comments", True)),
                     )
+                    schema = _text(body, "schema")
+                    questions = _text_list(body, "questions")
                     results = executor.submit(
                         engine.query_batch,
-                        body["schema"],
-                        body["questions"],
-                        dialect=body.get("dialect", "sqlite"),
-                        evidences=body.get("evidences"),
+                        schema,
+                        questions,
+                        dialect=_dialect(body),
+                        evidences=_evidences(body, len(questions)),
                         gen_cfg=gcfg,
                     ).result()
                     self._send_json(
@@ -161,8 +217,10 @@ def make_handler(
                     self._chat(body)
                 else:
                     self._send_json(404, {"error": f"unknown route {self.path}"})
-            except Exception as exc:
+            except (ValueError, TypeError) as exc:  # includes BadRequest and the engine's input checks
                 self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": f"internal error: {type(exc).__name__}: {exc}"})
 
         def _gen_cfg(self, body: dict[str, Any]) -> GenerationConfig:
             temp, top_p = body.get("temperature"), body.get("top_p")
@@ -175,6 +233,9 @@ def make_handler(
 
         def _chat(self, body: dict[str, Any]) -> None:
             t0 = time.time()
+            msgs = body.get("messages")
+            if not isinstance(msgs, list) or not msgs:
+                raise BadRequest("missing required field 'messages' (a non-empty list)")
             ctk = body.get("chat_template_kwargs") or {}
             kw: dict[str, Any] = {
                 "tools": body.get("tools") or None,
@@ -378,7 +439,7 @@ def serve_http(
         if dynamic_batch
         else ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
     )
-    server = ThreadingHTTPServer(
+    server = _Server(
         (host, port),
         make_handler(engine, served_model_name, request_log, gpu_executor, dynamic_batch=dynamic_batch),
     )
