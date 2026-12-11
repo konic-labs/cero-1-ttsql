@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from cero1.batcher import DynamicBatcher
 from cero1.chat import ContentStreamer
 from cero1.engine import CeroEngine, GenerationConfig
 
@@ -18,11 +19,18 @@ def make_handler(
     engine: CeroEngine,
     served_model_name: str | None = None,
     request_log: str | None = None,
-    gpu_executor: ThreadPoolExecutor | None = None,
+    gpu_executor: ThreadPoolExecutor | DynamicBatcher | None = None,
+    dynamic_batch: bool = False,
 ):
     name = served_model_name or engine.model_fingerprint
     log_lock = threading.Lock()
-    executor = gpu_executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
+    if gpu_executor is not None:
+        executor: ThreadPoolExecutor | DynamicBatcher = gpu_executor
+    elif dynamic_batch:
+        executor = DynamicBatcher(engine)
+    else:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
+    batcher = executor if isinstance(executor, DynamicBatcher) else None
 
     class CeroRequestHandler(BaseHTTPRequestHandler):
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -84,14 +92,23 @@ def make_handler(
                         top_p=float(body.get("top_p", 1.0)),
                         comments=bool(body.get("comments", True)),
                     )
-                    res = executor.submit(
-                        engine.query,
-                        body["schema"],
-                        body["question"],
-                        dialect=body.get("dialect", "sqlite"),
-                        evidence=body.get("evidence", ""),
-                        gen_cfg=gcfg,
-                    ).result()
+                    if batcher is not None:
+                        res = batcher.submit_query(
+                            body["schema"],
+                            body["question"],
+                            dialect=body.get("dialect", "sqlite"),
+                            evidence=body.get("evidence", ""),
+                            gen_cfg=gcfg,
+                        ).result()
+                    else:
+                        res = executor.submit(
+                            engine.query,
+                            body["schema"],
+                            body["question"],
+                            dialect=body.get("dialect", "sqlite"),
+                            evidence=body.get("evidence", ""),
+                            gen_cfg=gcfg,
+                        ).result()
                     self._send_json(
                         200,
                         {
@@ -169,7 +186,10 @@ def make_handler(
                 self._stream(body, kw, t0)
                 return
             try:
-                resp = executor.submit(engine.chat_complete, body["messages"], n=int(body.get("n", 1)), **kw).result()
+                if batcher is not None:
+                    resp = batcher.submit_chat(body["messages"], n=int(body.get("n", 1)), **kw).result()
+                else:
+                    resp = executor.submit(engine.chat_complete, body["messages"], n=int(body.get("n", 1)), **kw).result()
             except Exception as exc:
                 self._log(body, {"error": str(exc)}, t0)
                 raise
@@ -186,15 +206,36 @@ def make_handler(
                 tokens.put(tid)
                 return not cancel.is_set()
 
-            def run() -> None:
+            if batcher is not None:
+                done_ev = threading.Event()
                 try:
-                    out["resp"] = engine.chat_complete(body["messages"], n=1, on_token=on_token, **kw)
-                except Exception as exc:  # reported to the client as an SSE error event
-                    out["err"] = exc
-                finally:
-                    tokens.put(None)
+                    raw_fut = batcher.submit_chat(body["messages"], n=1, on_token=on_token, **kw)
 
-            worker_fut = executor.submit(run)
+                    def _on_done(f) -> None:
+                        try:
+                            out["resp"] = f.result()
+                        except Exception as exc:  # reported to the client as an SSE error event
+                            out["err"] = exc
+                        finally:
+                            tokens.put(None)
+                            done_ev.set()
+
+                    raw_fut.add_done_callback(_on_done)
+                except Exception as exc:
+                    out["err"] = exc
+                    tokens.put(None)
+                    done_ev.set()
+                worker_fut = type("_DoneWait", (), {"result": staticmethod(done_ev.wait)})()
+            else:
+                def run() -> None:
+                    try:
+                        out["resp"] = engine.chat_complete(body["messages"], n=1, on_token=on_token, **kw)
+                    except Exception as exc:  # reported to the client as an SSE error event
+                        out["err"] = exc
+                    finally:
+                        tokens.put(None)
+
+                worker_fut = executor.submit(run)
             cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
             include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
             self.send_response(200)
@@ -330,10 +371,21 @@ def serve_http(
     port: int = 8080,
     served_model_name: str | None = None,
     request_log: str | None = None,
+    dynamic_batch: bool = False,
 ) -> None:
-    gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
-    server = ThreadingHTTPServer((host, port), make_handler(engine, served_model_name, request_log, gpu_executor))
-    print(f"[cero1] serving on http://{host}:{port} (model={engine.model_fingerprint})", flush=True)
+    gpu_executor: ThreadPoolExecutor | DynamicBatcher = (
+        DynamicBatcher(engine)
+        if dynamic_batch
+        else ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
+    )
+    server = ThreadingHTTPServer(
+        (host, port),
+        make_handler(engine, served_model_name, request_log, gpu_executor, dynamic_batch=dynamic_batch),
+    )
+    print(
+        f"[cero1] serving on http://{host}:{port} (model={engine.model_fingerprint}, dynamic_batch={dynamic_batch})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

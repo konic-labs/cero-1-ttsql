@@ -37,6 +37,24 @@ from cero1.kernels.shared_prefix_attn import (
 
 
 _SLOW_PREFILL_WARNED = False
+_FLA_CHUNK_GDN: Any = None
+_FLA_CHECKED = False
+
+
+def preload_fla() -> Any:
+    """Import and cache fla's chunk_gated_delta_rule once (avoids paying ~1.3 s inside prefill timers)."""
+    global _FLA_CHUNK_GDN, _FLA_CHECKED
+    if _FLA_CHECKED:
+        return _FLA_CHUNK_GDN
+    _FLA_CHECKED = True
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+        _FLA_CHUNK_GDN = chunk_gated_delta_rule
+    except Exception as e:
+        _FLA_CHUNK_GDN = None
+        _warn_slow_prefill(e)
+    return _FLA_CHUNK_GDN
 
 
 def _warn_slow_prefill(err: Exception) -> None:
@@ -202,24 +220,24 @@ class GatedDeltaNetLayer(nn.Module):
             # Prefill path: use FLA chunk_gated_delta_rule on CUDA if available, else exact step loop.
             used_fla = False
             if q.is_cuda:
-                try:
-                    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-                    core_out, final_state = chunk_gated_delta_rule(
-                        q,
-                        k,
-                        v,
-                        g=g,
-                        beta=beta,
-                        initial_state=state,
-                        output_final_state=True,
-                        use_qk_l2norm_in_kernel=True,
-                    )
-                    state.copy_(final_state.to(torch.float32))
-                    used_fla = True
-                except Exception as e:
-                    used_fla = False
-                    _warn_slow_prefill(e)
+                chunk_gated_delta_rule = preload_fla()
+                if chunk_gated_delta_rule is not None:
+                    try:
+                        core_out, final_state = chunk_gated_delta_rule(
+                            q,
+                            k,
+                            v,
+                            g=g,
+                            beta=beta,
+                            initial_state=state,
+                            output_final_state=True,
+                            use_qk_l2norm_in_kernel=True,
+                        )
+                        state.copy_(final_state.to(torch.float32))
+                        used_fla = True
+                    except Exception as e:
+                        used_fla = False
+                        _warn_slow_prefill(e)
             if not used_fla:
                 outs = []
                 for t in range(S):
@@ -274,25 +292,25 @@ class GatedDeltaNetLayer(nn.Module):
         state = cache.gdn_states[self.layer_idx]
         used_fla = False
         if q.is_cuda:
-            try:
-                from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-                core_out, final_state = chunk_gated_delta_rule(
-                    q,
-                    k,
-                    v,
-                    g=g,
-                    beta=beta,
-                    initial_state=state,
-                    output_final_state=True,
-                    cu_seqlens=cu_seqlens,
-                    use_qk_l2norm_in_kernel=True,
-                )
-                state.copy_(final_state.to(torch.float32))
-                used_fla = True
-            except Exception as e:
-                used_fla = False
-                _warn_slow_prefill(e)
+            chunk_gated_delta_rule = preload_fla()
+            if chunk_gated_delta_rule is not None:
+                try:
+                    core_out, final_state = chunk_gated_delta_rule(
+                        q,
+                        k,
+                        v,
+                        g=g,
+                        beta=beta,
+                        initial_state=state,
+                        output_final_state=True,
+                        cu_seqlens=cu_seqlens,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                    state.copy_(final_state.to(torch.float32))
+                    used_fla = True
+                except Exception as e:
+                    used_fla = False
+                    _warn_slow_prefill(e)
         if not used_fla:
             cu = cu_seqlens.tolist()
             core_out = torch.empty((1, T, self.num_v_heads, self.head_v_dim), device=q.device, dtype=q.dtype)

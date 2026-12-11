@@ -90,6 +90,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Append one JSON line per chat request (prompt tail, raw output, tool calls)",
     )
+    p_serve.add_argument(
+        "--dynamic-batch",
+        action="store_true",
+        default=False,
+        help="Batch concurrent greedy requests sharing a schema on the GPU worker (default: off)",
+    )
 
     p_bench = sub.add_parser("bench", help="Benchmark shared-schema prime-and-fork batched decode throughput")
     _add_common(p_bench)
@@ -163,6 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 port=args.port,
                 served_model_name=args.served_model_name,
                 request_log=args.request_log,
+                dynamic_batch=args.dynamic_batch,
             )
         elif args.cmd == "bench":
             prefix_ids = [100 + (i % 500) for i in range(args.schema_tokens)]

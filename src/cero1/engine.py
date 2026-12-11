@@ -22,7 +22,7 @@ from cero1.cache import (
 from cero1.graph_decode import B1CUDAGraphRunner, BatchedCUDAGraphRunner, select_batch_bucket
 from cero1.kernels.b1_decode_attn import HAS_TRITON as _HAS_B1_GRAPH_TRITON
 from cero1.kernels.lm_head_sampler import fused_lm_head_sample
-from cero1.model import CeroQwen35Model
+from cero1.model import CeroQwen35Model, preload_fla
 from cero1.parse import ParsedOutput, parse_output
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -130,6 +130,7 @@ class CeroEngine:
         self._active_primed: PrimedSchemaState | None = None
         self._b1_graph_runner: B1CUDAGraphRunner | None = None
         self._batched_graph_runners: dict[int, BatchedCUDAGraphRunner] = {}
+        self._prefill_warmed = False
 
         self._stop_watchdog = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
@@ -275,6 +276,22 @@ class CeroEngine:
                 if self._active_primed is not None:
                     self._active_primed = self._active_primed.to(self.target_device)
                 self._on_gpu = True
+            if self.target_device.type == "cuda" and not self._prefill_warmed:
+                self._prefill_warmed = True
+                preload_fla()
+                # Warm prefill Triton/FLA kernels once on a tiny 4-token dummy input so
+                # first-call prime_ms/prefill_ms measures prompt reading, not kernel loading.
+                with torch.no_grad():
+                    w_ids = torch.zeros((1, 4), dtype=torch.long, device=self.target_device)
+                    w_cache = HybridDecodeCache(
+                        self.model.config,
+                        batch_size=1,
+                        max_priv_len=4,
+                        device=self.target_device,
+                        dtype=self.dtype,
+                    )
+                    self.model.forward_hidden(w_ids, w_cache, last_only=True)
+                    self._sync()
 
     def _idle_loop(self) -> None:
         while not self._stop_watchdog.wait(timeout=max(1.0, min(10.0, self.idle_unload_s / 4.0))):
@@ -652,23 +669,19 @@ class CeroEngine:
             use_disk_cache=use_disk_cache,
         )[0]
 
-    def chat_complete(
+    def _prepare_chat_prompt(
         self,
         messages: Sequence[dict[str, Any]],
         *,
         tools: Sequence[dict[str, Any]] | None = None,
-        gen_cfg: GenerationConfig = GenerationConfig(),
-        n: int = 1,
         use_disk_cache: bool = True,
         enable_thinking: bool = False,
-        on_token: Callable[[int, int], bool | None] | None = None,
-    ) -> dict[str, Any]:
-        """OpenAI-compatible chat completion: the model's own chat template, tool calls, shared-prefix caching."""
+    ) -> tuple[list[int], list[int], list[dict[str, Any]] | None, bool]:
         msgs = normalize_messages(messages)
-        tools = list(tools) if tools else None
+        tools_list = list(tools) if tools else None
         if self.chat_template is not None:
-            full_prompt = render_chat(self.chat_template, msgs, tools=tools, enable_thinking=enable_thinking)
-        elif tools:
+            full_prompt = render_chat(self.chat_template, msgs, tools=tools_list, enable_thinking=enable_thinking)
+        elif tools_list:
             raise ValueError("tool calling needs the model's chat_template.jinja")
         else:
             full_prompt = format_chat_messages(msgs, enable_thinking=enable_thinking)
@@ -676,17 +689,15 @@ class CeroEngine:
         sys_idx = full_prompt.find("<|im_end|>\n")
         sys_end = sys_idx + len("<|im_end|>\n")
         if (
-            (tools or len(msgs) > 2)
+            (tools_list or len(msgs) > 2)
             and full_prompt.startswith("<|im_start|>system\n")
             and sys_idx > 0
             and sys_end < len(full_prompt)
         ):
-            # Agent and multi-turn chats: the system block (prompt and tools) is what every turn shares.
             prefix_str, suffix_str = full_prompt[:sys_end], full_prompt[sys_end:]
             use_disk_cache = False
         else:
             prefix_str, suffix_str = split_cacheable_chat_prefix(full_prompt)
-        n = max(1, int(n))
 
         if prefix_str:
             prefix_ids = self._encode(prefix_str)
@@ -697,17 +708,20 @@ class CeroEngine:
                 prefix_ids, suffix_ids = all_ids[:-16], all_ids[-16:]
             else:
                 prefix_ids, suffix_ids = all_ids[: max(1, len(all_ids) - 1)], all_ids[max(1, len(all_ids) - 1) :]
+        return prefix_ids, suffix_ids, tools_list, use_disk_cache
 
-        prompt_tokens = len(prefix_ids) + len(suffix_ids)
-        self._check_context_limit(prompt_tokens, gen_cfg.max_new_tokens)
-
-        primed, hit, prime_ms = self.prime_schema_ids(prefix_ids, use_disk_cache=use_disk_cache)
-        gen_ids_list, suf_ms, dec_ms = self.generate_from_primed(
-            primed,
-            [suffix_ids] * n,
-            gen_cfg=gen_cfg,
-            on_token=on_token,
-        )
+    def _build_chat_response(
+        self,
+        gen_ids_list: Sequence[list[int]],
+        *,
+        prompt_tokens: int,
+        prefix_len: int,
+        max_new_tokens: int,
+        tools: list[dict[str, Any]] | None,
+        hit: bool,
+        prefill_ms: float,
+        decode_ms: float,
+    ) -> dict[str, Any]:
         choices = []
         raws: list[str] = []
         comp_tokens = 0
@@ -721,7 +735,7 @@ class CeroEngine:
                 message["tool_calls"] = calls
                 if not message["content"]:
                     message["content"] = None
-            if len(g_ids) >= gen_cfg.max_new_tokens:
+            if len(g_ids) >= max_new_tokens:
                 finish_reason = "length"
             else:
                 finish_reason = "tool_calls" if calls else "stop"
@@ -739,9 +753,46 @@ class CeroEngine:
             },
             "cero1_meta": {
                 "cache_hit": hit,
-                "cached_prompt_tokens": len(prefix_ids) if hit else 0,
-                "prefill_ms": round(prime_ms + suf_ms, 2),
-                "decode_ms": round(dec_ms, 2),
+                "cached_prompt_tokens": prefix_len if hit else 0,
+                "prefill_ms": round(prefill_ms, 2),
+                "decode_ms": round(decode_ms, 2),
                 "raw_text": raws,
             },
         }
+
+    def chat_complete(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
+        gen_cfg: GenerationConfig = GenerationConfig(),
+        n: int = 1,
+        use_disk_cache: bool = True,
+        enable_thinking: bool = False,
+        on_token: Callable[[int, int], bool | None] | None = None,
+    ) -> dict[str, Any]:
+        """OpenAI-compatible chat completion: the model's own chat template, tool calls, shared-prefix caching."""
+        prefix_ids, suffix_ids, tools_list, use_disk_cache = self._prepare_chat_prompt(
+            messages, tools=tools, use_disk_cache=use_disk_cache, enable_thinking=enable_thinking
+        )
+        n = max(1, int(n))
+        prompt_tokens = len(prefix_ids) + len(suffix_ids)
+        self._check_context_limit(prompt_tokens, gen_cfg.max_new_tokens)
+
+        primed, hit, prime_ms = self.prime_schema_ids(prefix_ids, use_disk_cache=use_disk_cache)
+        gen_ids_list, suf_ms, dec_ms = self.generate_from_primed(
+            primed,
+            [suffix_ids] * n,
+            gen_cfg=gen_cfg,
+            on_token=on_token,
+        )
+        return self._build_chat_response(
+            gen_ids_list,
+            prompt_tokens=prompt_tokens,
+            prefix_len=len(prefix_ids),
+            max_new_tokens=gen_cfg.max_new_tokens,
+            tools=tools_list,
+            hit=hit,
+            prefill_ms=prime_ms + suf_ms,
+            decode_ms=dec_ms,
+        )
