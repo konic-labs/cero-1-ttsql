@@ -21,9 +21,44 @@ import torch
 import torch.nn.functional as F
 
 try:
+    from torch.nn.attention import SDPBackend as _SDPBackend
+    from torch.nn.attention import sdpa_kernel as _sdpa_kernel
+except Exception:
+    _SDPBackend = None
+    _sdpa_kernel = None
+
+try:
     from torch.nn.attention.bias import causal_lower_right as _causal_lower_right
 except Exception:
     _causal_lower_right = None
+
+
+def _sdpa_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    attn_mask=None,
+    is_causal: bool = False,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+) -> torch.Tensor:
+    """Run SDPA, skipping cuDNN on Hopper (sm90) where its shape-keyed plan cache stalls ~740 ms per new length."""
+    if (
+        q.is_cuda
+        and _sdpa_kernel is not None
+        and _SDPBackend is not None
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+    ):
+        with _sdpa_kernel(
+            [_SDPBackend.FLASH_ATTENTION, _SDPBackend.EFFICIENT_ATTENTION, _SDPBackend.MATH]
+        ):
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa
+            )
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa
+    )
 
 try:
     import triton
@@ -431,15 +466,15 @@ def shared_prefix_attention(
         if use_sdpa and (Q_len > 1 or L_p <= 8192):
             enable_gqa = H_q != k_priv.shape[1]
             if not causal_priv or Q_len == 1:
-                return F.scaled_dot_product_attention(
+                return _sdpa_prefill(
                     q, k_priv, v_priv, is_causal=False, scale=scale, enable_gqa=enable_gqa
                 )
             if Q_len == L_p:
-                return F.scaled_dot_product_attention(
+                return _sdpa_prefill(
                     q, k_priv, v_priv, is_causal=True, scale=scale, enable_gqa=enable_gqa
                 )
             if _causal_lower_right is not None:
-                return F.scaled_dot_product_attention(
+                return _sdpa_prefill(
                     q,
                     k_priv,
                     v_priv,
@@ -459,7 +494,7 @@ def shared_prefix_attention(
         v_all = torch.cat([v_shared, v_priv], dim=2)
         enable_gqa = H_q != k_all.shape[1]
         mask = _causal_lower_right(Q_len, k_all.shape[2]) if causal_priv else None
-        return F.scaled_dot_product_attention(
+        return _sdpa_prefill(
             q, k_all, v_all, attn_mask=mask, scale=scale, enable_gqa=enable_gqa
         )
 
