@@ -48,7 +48,7 @@ Without the model server you can still browse schemas and run SQL. Asking then s
 - **Question:** write your own or pick a sample. **Notes** is optional: business terms the schema does not spell out, sent as the prompt's `Notes:` line. Ctrl+Enter asks.
 - **Answer:** the plan comment, or the reason when the schema cannot answer. Under it: the prompt's length in tokens, the time to read the prompt and to write the answer, and whether the schema was already cached.
 - **SQL:** the model's query, ready to edit. Ctrl+Enter runs it. You can also write your own.
-- **Rows:** the result, up to 1,000 rows.
+- **Rows:** the result, up to 1,000 rows. Integers outside the browser’s safe integer range are sent as text so all digits stay exact.
 
 When the model answers with a query, the playground runs it once right away, so the rows arrive with the answer.
 
