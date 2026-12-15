@@ -243,14 +243,19 @@ def make_handler(
                 "enable_thinking": bool(ctk.get("enable_thinking", False)),
                 "use_disk_cache": bool(body.get("use_disk_cache", True)),
             }
+            n = body.get("n", 1)
+            if type(n) is not int or n < 1:
+                raise BadRequest("'n' must be a positive integer")
             if body.get("stream"):
+                if n != 1:
+                    raise BadRequest("streaming requires 'n' to be 1")
                 self._stream(body, kw, t0)
                 return
             try:
                 if batcher is not None:
-                    resp = batcher.submit_chat(body["messages"], n=int(body.get("n", 1)), **kw).result()
+                    resp = batcher.submit_chat(body["messages"], n=n, **kw).result()
                 else:
-                    resp = executor.submit(engine.chat_complete, body["messages"], n=int(body.get("n", 1)), **kw).result()
+                    resp = executor.submit(engine.chat_complete, body["messages"], n=n, **kw).result()
             except Exception as exc:
                 self._log(body, {"error": str(exc)}, t0)
                 raise
