@@ -43,6 +43,28 @@ def _post(url: str, data: bytes) -> tuple[int, dict]:
         return err.code, json.load(err)
 
 
+@pytest.mark.parametrize(
+    ("path", "field", "value"),
+    [
+        ("/v1/sql", "max_tokens", 0),
+        ("/v1/sql", "max_tokens", 1.5),
+        ("/v1/sql/batch", "temperature", -0.1),
+        ("/v1/sql/batch", "top_p", 1.1),
+        ("/v1/chat/completions", "max_completion_tokens", 0),
+        ("/v1/chat/completions", "temperature", "nan"),
+        ("/v1/chat/completions", "top_k", -1),
+    ],
+)
+def test_invalid_generation_settings_name_the_field(base_url, path, field, value):
+    body = {
+        "schema": SCHEMA, "question": "How many?", "questions": ["How many?"],
+        "messages": [{"role": "user", "content": "Count orders"}], field: value,
+    }
+    status, payload = _post(base_url + path, json.dumps(body).encode())
+    assert status == 400
+    assert field in payload["error"]
+
+
 SCHEMA = "CREATE TABLE t (id INTEGER);"
 
 

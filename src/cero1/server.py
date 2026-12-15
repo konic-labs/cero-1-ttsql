@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
 import threading
 import time
@@ -53,6 +54,46 @@ def _evidences(body: dict[str, Any], n_questions: int) -> list[str] | None:
     if not isinstance(evs, list) or len(evs) != n_questions or not all(e is None or isinstance(e, str) for e in evs):
         raise BadRequest(f"'evidences' must be a list of {n_questions} strings (or nulls), one per question")
     return [e or "" for e in evs]
+
+
+def _integer_setting(body: dict[str, Any], key: str, default: int, minimum: int) -> int:
+    value = body.get(key)
+    if value is None:
+        return default
+    if type(value) is not int or value < minimum:
+        raise BadRequest(f"'{key}' must be an integer of at least {minimum}")
+    return value
+
+
+def _float_setting(body: dict[str, Any], key: str, default: float) -> float:
+    value = body.get(key)
+    if value is None:
+        return default
+    if type(value) not in (int, float):
+        raise BadRequest(f"'{key}' must be a finite number")
+    try:
+        if math.isfinite(value):
+            return float(value)
+    except OverflowError:
+        pass
+    raise BadRequest(f"'{key}' must be a finite number")
+
+
+def _generation_config(body: dict[str, Any], *, chat: bool = False) -> GenerationConfig:
+    max_key = "max_completion_tokens" if chat and body.get("max_completion_tokens") is not None else "max_tokens"
+    temperature = _float_setting(body, "temperature", 0.0)
+    top_p = _float_setting(body, "top_p", 1.0)
+    if temperature < 0:
+        raise BadRequest("'temperature' must be non-negative")
+    if not 0 < top_p <= 1:
+        raise BadRequest("'top_p' must be greater than 0 and at most 1")
+    return GenerationConfig(
+        max_new_tokens=_integer_setting(body, max_key, 512, 1),
+        temperature=temperature,
+        top_k=_integer_setting(body, "top_k", 0, 0) if chat else 0,
+        top_p=top_p,
+        comments=True if chat else bool(body.get("comments", True)),
+    )
 
 
 class _Server(ThreadingHTTPServer):
@@ -139,12 +180,7 @@ def make_handler(
                         },
                     )
                 elif self.path == "/v1/sql":
-                    gcfg = GenerationConfig(
-                        max_new_tokens=int(body.get("max_tokens", 512)),
-                        temperature=float(body.get("temperature", 0.0)),
-                        top_p=float(body.get("top_p", 1.0)),
-                        comments=bool(body.get("comments", True)),
-                    )
+                    gcfg = _generation_config(body)
                     schema, question, dialect = _text(body, "schema"), _text(body, "question"), _dialect(body)
                     if batcher is not None:
                         res = batcher.submit_query(
@@ -179,12 +215,7 @@ def make_handler(
                         },
                     )
                 elif self.path == "/v1/sql/batch":
-                    gcfg = GenerationConfig(
-                        max_new_tokens=int(body.get("max_tokens", 512)),
-                        temperature=float(body.get("temperature", 0.0)),
-                        top_p=float(body.get("top_p", 1.0)),
-                        comments=bool(body.get("comments", True)),
-                    )
+                    gcfg = _generation_config(body)
                     schema = _text(body, "schema")
                     questions = _text_list(body, "questions")
                     results = executor.submit(
@@ -222,15 +253,6 @@ def make_handler(
             except Exception as exc:
                 self._send_json(500, {"error": f"internal error: {type(exc).__name__}: {exc}"})
 
-        def _gen_cfg(self, body: dict[str, Any]) -> GenerationConfig:
-            temp, top_p = body.get("temperature"), body.get("top_p")
-            return GenerationConfig(
-                max_new_tokens=int(body.get("max_completion_tokens") or body.get("max_tokens") or 512),
-                temperature=0.0 if temp is None else float(temp),
-                top_k=int(body.get("top_k") or 0),
-                top_p=1.0 if top_p is None else float(top_p),
-            )
-
         def _chat(self, body: dict[str, Any]) -> None:
             t0 = time.time()
             msgs = body.get("messages")
@@ -239,7 +261,7 @@ def make_handler(
             ctk = body.get("chat_template_kwargs") or {}
             kw: dict[str, Any] = {
                 "tools": body.get("tools") or None,
-                "gen_cfg": self._gen_cfg(body),
+                "gen_cfg": _generation_config(body, chat=True),
                 "enable_thinking": bool(ctk.get("enable_thinking", False)),
                 "use_disk_cache": bool(body.get("use_disk_cache", True)),
             }
