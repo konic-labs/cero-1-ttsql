@@ -96,8 +96,14 @@ def _cell(value: Any) -> Any:
 def connect_read_only(db: Database) -> sqlite3.Connection:
     """Open a database so that nothing can change it: a mode=ro URI, then PRAGMA query_only."""
     query = "mode=ro&immutable=1" if db.immutable else "mode=ro"
-    con = sqlite3.connect(f"{db.path.resolve().as_uri()}?{query}", uri=True)
-    con.execute("PRAGMA query_only = ON")
+    con = None
+    try:
+        con = sqlite3.connect(f"{db.path.resolve().as_uri()}?{query}", uri=True)
+        con.execute("PRAGMA query_only = ON")
+    except (sqlite3.Error, OSError) as exc:
+        if con is not None:
+            con.close()
+        raise PlaygroundError(f"Could not open this database: {exc}") from exc
     return con
 
 
