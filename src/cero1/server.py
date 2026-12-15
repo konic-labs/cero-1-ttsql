@@ -439,19 +439,19 @@ def serve_http(
         if dynamic_batch
         else ThreadPoolExecutor(max_workers=1, thread_name_prefix="cero1-gpu")
     )
-    server = _Server(
-        (host, port),
-        make_handler(engine, served_model_name, request_log, gpu_executor, dynamic_batch=dynamic_batch),
-    )
-    print(
-        f"[cero1] serving on http://{host}:{port} (model={engine.model_fingerprint}, dynamic_batch={dynamic_batch})",
-        flush=True,
-    )
     try:
-        server.serve_forever()
+        with _Server(
+            (host, port),
+            make_handler(engine, served_model_name, request_log, gpu_executor, dynamic_batch=dynamic_batch),
+        ) as server:
+            print(
+                f"[cero1] serving on http://{host}:{server.server_port} "
+                f"(model={engine.model_fingerprint}, dynamic_batch={dynamic_batch})",
+                flush=True,
+            )
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
         gpu_executor.shutdown(wait=True)
         engine.close()
