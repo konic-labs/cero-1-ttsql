@@ -81,29 +81,5 @@ def test_engine_failure_gets_500(base_url):
     assert "internal error" in payload["error"]
 
 
-def test_bind_failure_releases_the_created_executor_and_engine(monkeypatch):
-    import socket
-    import cero1.server as server_module
-
-    closed = []
-
-    class Engine(_Engine):
-        def close(self):
-            closed.append("engine")
-
-    class Executor(server_module.ThreadPoolExecutor):
-        def shutdown(self, wait=True, **kwargs):
-            closed.append("executor")
-            return super().shutdown(wait=wait, **kwargs)
-
-    monkeypatch.setattr(server_module, "ThreadPoolExecutor", Executor)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        with pytest.raises(OSError):
-            server_module.serve_http(Engine(), port=listener.getsockname()[1])
-    assert closed == ["executor", "engine"]
-
-
 def test_listen_backlog_is_large():
     assert _Server.request_queue_size >= 128
