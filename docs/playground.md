@@ -69,6 +69,12 @@ Each comes with four questions to try, in English and Turkish. One of the four i
 - `--db path/to/file.db` opens the file where it is, read-only.
 - **Open a SQLite file** in the page sends the playground a copy, up to 256 MB. The copy opens read-only and is removed when the playground stops. Your file is not touched.
 
+The browser uploads only the selected file. If another program has the database open in write-ahead logging (WAL) mode, recent commits can still be in the separate `-wal` file. To upload a consistent snapshot that includes those commits, use SQLite's backup command and open the snapshot in the page:
+
+```bash
+sqlite3 -readonly path/to/live.db '.backup path/to/snapshot.db'
+```
+
 The model gets the file's own `CREATE TABLE` and `CREATE VIEW` statements as the schema, in file order: the plain layout it was trained on. See [Prompt format](prompt-format.md).
 
 ## Read-only and local
