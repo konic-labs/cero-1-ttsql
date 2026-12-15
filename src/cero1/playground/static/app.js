@@ -28,7 +28,7 @@ async function api(path, options = {}) {
 const postJSON = (path, body) =>
   api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-const state = { databases: [], current: null };
+const state = { databases: [], current: null, selection: 0 };
 
 // Model server status
 async function refreshStatus() {
@@ -64,7 +64,10 @@ async function loadDatabases(selectId) {
 }
 
 async function selectDatabase(id) {
+  const selection = ++state.selection;
   state.current = id;
+  $("ask").disabled = false;
+  $("run").disabled = false;
   renderDatabases();
   const db = state.databases.find((d) => d.id === id);
   $("chips").replaceChildren(
@@ -75,13 +78,15 @@ async function selectDatabase(id) {
   setSql("");
   clearRows();
   const box = $("schema");
+  $("schema-count").textContent = "";
   box.replaceChildren(h("p", { class: "busy" }, "Reading the schema"));
   try {
     const schema = await api(`/api/schema?id=${encodeURIComponent(id)}`);
+    if (selection !== state.selection) return;
     $("schema-count").textContent = `${schema.tables.length} ${schema.tables.length === 1 ? "table" : "tables"}`;
     box.replaceChildren(...schema.tables.map(renderTable));
   } catch (err) {
-    $("schema-count").textContent = "";
+    if (selection !== state.selection) return;
     box.replaceChildren(h("p", { class: "error" }, err.message));
   }
 }
@@ -132,10 +137,12 @@ async function ask() {
   const question = $("question").value.trim();
   if (!state.current || !question) { $("question").focus(); return; }
   const button = $("ask");
+  const selection = state.selection;
   button.disabled = true;
   $("answer").replaceChildren(h("p", { class: "busy" }, "Asking Cero-1-ttSQL"));
   try {
     const r = await postJSON("/api/ask", { id: state.current, question, notes: $("notes").value });
+    if (selection !== state.selection) return;
     if (r.kind === "sql") {
       $("answer").replaceChildren(
         h("div", { class: "answer-block" }, h("div", { class: "label" }, "Plan"), h("p", {}, r.comment || "No plan comment.")),
@@ -156,9 +163,9 @@ async function ask() {
       clearRows();
     }
   } catch (err) {
-    $("answer").replaceChildren(h("p", { class: "error" }, err.message));
+    if (selection === state.selection) $("answer").replaceChildren(h("p", { class: "error" }, err.message));
   } finally {
-    button.disabled = false;
+    if (selection === state.selection) button.disabled = false;
   }
 }
 
@@ -188,11 +195,13 @@ async function run() {
   const sql = $("sql").value;
   if (!state.current || !sql.trim()) { $("sql").focus(); return; }
   const button = $("run");
+  const selection = state.selection;
   button.disabled = true;
   $("rows-meta").textContent = "";
   $("rows").replaceChildren(h("p", { class: "busy" }, "Running"));
   try {
     const r = await postJSON("/api/run", { id: state.current, sql });
+    if (selection !== state.selection) return;
     const n = r.rows.length;
     $("rows-meta").textContent = `${r.truncated ? `first ${n.toLocaleString("en-US")}` : n.toLocaleString("en-US")} ${n === 1 ? "row" : "rows"}  ·  ${r.ms} ms`;
     if (!r.columns.length) {
@@ -207,9 +216,9 @@ async function run() {
           h("thead", {}, h("tr", {}, ...r.columns.map((c, i) => h("th", numeric[i] ? { class: "num" } : {}, c)))),
           h("tbody", {}, ...r.rows.map((row) => h("tr", {}, ...row.map(cell)))))));
   } catch (err) {
-    $("rows").replaceChildren(h("p", { class: "error" }, err.message));
+    if (selection === state.selection) $("rows").replaceChildren(h("p", { class: "error" }, err.message));
   } finally {
-    button.disabled = false;
+    if (selection === state.selection) button.disabled = false;
   }
 }
 
