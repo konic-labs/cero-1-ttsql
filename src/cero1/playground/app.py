@@ -109,7 +109,7 @@ def _limit_time(con: sqlite3.Connection, seconds: float) -> None:
 def _schema_objects(con: sqlite3.Connection) -> list[tuple[str, str, str]]:
     return con.execute(
         "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') "
-        "AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+        "AND sql IS NOT NULL AND lower(name) NOT GLOB 'sqlite_*' ORDER BY rowid"
     ).fetchall()
 
 
@@ -142,7 +142,8 @@ def read_schema(db: Database) -> dict[str, Any]:
                     refs[fk[3]] = f"{fk[2]}.{fk[4]}" if fk[4] else fk[2]
             columns = [
                 {"name": c[1], "type": c[2], "pk": bool(c[5]), "references": refs.get(c[1])}
-                for c in con.execute(f"PRAGMA table_info({quoted})")
+                for c in con.execute(f"PRAGMA table_xinfo({quoted})")
+                if c[6] != 1  # exclude hidden virtual-table columns, keep generated columns
             ]
             _limit_time(con, COUNT_SECONDS)
             try:
