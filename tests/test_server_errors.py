@@ -81,5 +81,36 @@ def test_engine_failure_gets_500(base_url):
     assert "internal error" in payload["error"]
 
 
+def test_stream_completes_when_request_log_cannot_be_written(tmp_path):
+    class ChatEngine(_Engine):
+        def chat_complete(self, *args, **kwargs):
+            return {
+                "choices": [{"message": {"content": "SELECT 1"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+                "cero1_meta": {
+                    "raw_text": ["SELECT 1"], "cache_hit": False, "prefill_ms": 0.1, "decode_ms": 0.2,
+                },
+            }
+
+    # Opening a directory as an append-only file fails consistently even as an administrator.
+    handler = make_handler(ChatEngine(), request_log=str(tmp_path))
+    with _Server(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            body = {"messages": [{"role": "user", "content": "Count orders"}], "stream": True}
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions",
+                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                stream = response.read()
+            assert b'SELECT 1' in stream
+            assert stream.endswith(b"data: [DONE]\n\n")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_listen_backlog_is_large():
     assert _Server.request_queue_size >= 128

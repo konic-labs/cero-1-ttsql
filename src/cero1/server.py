@@ -416,8 +416,11 @@ def make_handler(
                     prefill_ms=meta["prefill_ms"],
                     decode_ms=meta["decode_ms"],
                 )
-            with log_lock, open(request_log, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            try:
+                with log_lock, open(request_log, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                self.log_error("could not append the request log: %s", exc)
 
         def log_message(self, fmt: str, *args: Any) -> None:
             ts = time.strftime("%H:%M:%S")
