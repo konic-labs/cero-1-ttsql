@@ -39,6 +39,15 @@ def _text_list(body: dict[str, Any], key: str) -> list[str]:
     return value
 
 
+def _optional_object(body: dict[str, Any], key: str) -> dict[str, Any]:
+    value = body.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise BadRequest(f"'{key}' must be an object")
+    return value
+
+
 def _dialect(body: dict[str, Any]) -> str:
     dialect = body.get("dialect", "sqlite")
     if dialect not in SUPPORTED_DIALECTS:
@@ -236,7 +245,9 @@ def make_handler(
             msgs = body.get("messages")
             if not isinstance(msgs, list) or not msgs:
                 raise BadRequest("missing required field 'messages' (a non-empty list)")
-            ctk = body.get("chat_template_kwargs") or {}
+            if not all(isinstance(message, dict) for message in msgs):
+                raise BadRequest("'messages' must contain only objects")
+            ctk = _optional_object(body, "chat_template_kwargs")
             kw: dict[str, Any] = {
                 "tools": body.get("tools") or None,
                 "gen_cfg": self._gen_cfg(body),
@@ -259,6 +270,7 @@ def make_handler(
             self._log(body, resp, t0)
 
         def _stream(self, body: dict[str, Any], kw: dict[str, Any], t0: float) -> None:
+            include_usage = bool(_optional_object(body, "stream_options").get("include_usage"))
             tokens: queue.Queue = queue.Queue()
             cancel = threading.Event()
             out: dict[str, Any] = {}
@@ -298,7 +310,6 @@ def make_handler(
 
                 worker_fut = executor.submit(run)
             cid, created = f"chatcmpl-{int(time.time() * 1000)}", int(time.time())
-            include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
