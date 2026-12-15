@@ -249,7 +249,10 @@ class Playground:
         try:
             with urllib.request.urlopen(self.server_url + "/v1/models", timeout=2) as resp:
                 models = json.loads(resp.read())
-            model = (models.get("data") or [{}])[0].get("id")
+            entries = models.get("data") if isinstance(models, dict) else None
+            if not isinstance(entries, list) or (entries and not isinstance(entries[0], dict)):
+                raise ValueError("Invalid model catalog")
+            model = entries[0].get("id") if entries else None
             return {"server": self.server_url, "reachable": True, "model": model}
         except (OSError, ValueError):
             return {"server": self.server_url, "reachable": False, "model": None}
@@ -269,13 +272,22 @@ class Playground:
         )
         try:
             with urllib.request.urlopen(request, timeout=ASK_TIMEOUT_SECONDS) as resp:
-                return json.loads(resp.read())
+                answer = json.loads(resp.read())
+            if not isinstance(answer, dict) or answer.get("kind") not in ("sql", "unanswerable", "invalid"):
+                raise ValueError("Invalid SQL response")
+            return answer
         except urllib.error.HTTPError as exc:
-            try:
-                detail = json.loads(exc.read()).get("error", exc.reason)
-            except ValueError:
-                detail = exc.reason
+            detail = exc.reason
+            with exc:
+                try:
+                    error = json.loads(exc.read())
+                    if isinstance(error, dict):
+                        detail = error.get("error") or detail
+                except ValueError:
+                    pass
             raise PlaygroundError(f"The model server returned an error: {detail}", 502) from exc
+        except ValueError as exc:
+            raise PlaygroundError("The model server did not return a valid SQL response.", 502) from exc
         except OSError as exc:
             raise PlaygroundError(
                 f"The model server at {self.server_url} is not reachable. Start it with "
