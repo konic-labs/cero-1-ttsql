@@ -69,6 +69,14 @@ def test_bad_requests_get_400_with_a_clear_message(base_url, path, body, message
     assert message in payload["error"]
 
 
+@pytest.mark.parametrize(("n", "message"), [(0, "'n' must be a positive integer"), (2, "streaming requires 'n' to be 1")])
+def test_stream_rejects_unsupported_choice_count_before_sse(base_url, n, message):
+    body = {"messages": [{"role": "user", "content": "Count orders"}], "stream": True, "n": n}
+    status, payload = _post(base_url + "/v1/chat/completions", json.dumps(body).encode())
+    assert status == 400
+    assert message in payload["error"]
+
+
 def test_invalid_json_gets_400(base_url):
     status, payload = _post(base_url + "/v1/sql", b"{not json")
     assert status == 400

@@ -100,6 +100,7 @@ The OpenAI chat completions API. Send the system prompt and user message in the 
 | `top_p` | `1.0` | Nucleus sampling |
 | `top_k` | `0` (off) | Top-k sampling |
 | `n` | `1` | Answers per request, decoded together. Streaming always sends one |
+| `n` | `1` | Number of completions, a positive integer. Streaming supports only `1` |
 | `stream` | `false` | Stream the answer as server-sent events |
 | `stream_options.include_usage` | `false` | Add a final chunk with token usage |
 | `tools` | none | OpenAI tool definitions. Tool calls in a reply come back as `tool_calls` |
