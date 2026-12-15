@@ -28,6 +28,7 @@ from cero1.playground.samples import SAMPLES, build_samples
 DEFAULT_SERVER = "http://127.0.0.1:8080"
 DEFAULT_PORT = 8765
 ROW_LIMIT = 1000
+JS_MAX_SAFE_INTEGER = (1 << 53) - 1
 RUN_SECONDS = 15
 COUNT_SECONDS = 2
 UPLOAD_LIMIT = 256 * 1024 * 1024
@@ -88,6 +89,8 @@ def _quote(name: str) -> str:
 def _cell(value: Any) -> Any:
     if isinstance(value, bytes):
         return f"<{len(value)} bytes>"
+    if isinstance(value, int) and abs(value) > JS_MAX_SAFE_INTEGER:
+        return str(value)
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     return value
