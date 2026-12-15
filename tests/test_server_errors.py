@@ -46,6 +46,24 @@ def _post(url: str, data: bytes) -> tuple[int, dict]:
 SCHEMA = "CREATE TABLE t (id INTEGER);"
 
 
+def test_sql_rejects_non_string_evidence_before_dispatch(base_url):
+    body = {"schema": SCHEMA, "question": "How many?", "evidence": {"text": "orders"}}
+    status, payload = _post(base_url + "/v1/sql", json.dumps(body).encode())
+    assert status == 400
+    assert payload["error"] == "'evidence' must be a string or null"
+
+
+def test_sql_normalizes_null_evidence(monkeypatch, base_url):
+    def query(self, *args, **kwargs):
+        raise ValueError(f"evidence={kwargs['evidence']!r}")
+
+    monkeypatch.setattr(_Engine, "query", query)
+    body = {"schema": SCHEMA, "question": "How many?", "evidence": None}
+    status, payload = _post(base_url + "/v1/sql", json.dumps(body).encode())
+    assert status == 400
+    assert payload["error"] == "evidence=''"
+
+
 @pytest.mark.parametrize(
     ("path", "body", "message"),
     [

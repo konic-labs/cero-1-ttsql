@@ -146,12 +146,15 @@ def make_handler(
                         comments=bool(body.get("comments", True)),
                     )
                     schema, question, dialect = _text(body, "schema"), _text(body, "question"), _dialect(body)
+                    evidence = body.get("evidence")
+                    if evidence is not None and not isinstance(evidence, str):
+                        raise BadRequest("'evidence' must be a string or null")
                     if batcher is not None:
                         res = batcher.submit_query(
                             schema,
                             question,
                             dialect=dialect,
-                            evidence=body.get("evidence", ""),
+                            evidence=evidence or "",
                             gen_cfg=gcfg,
                         ).result()
                     else:
@@ -160,7 +163,7 @@ def make_handler(
                             schema,
                             question,
                             dialect=dialect,
-                            evidence=body.get("evidence", ""),
+                            evidence=evidence or "",
                             gen_cfg=gcfg,
                         ).result()
                     self._send_json(
