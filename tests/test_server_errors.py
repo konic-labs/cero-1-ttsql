@@ -75,6 +75,22 @@ def test_invalid_json_gets_400(base_url):
     assert payload["error"] == "request body is not valid JSON"
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("messages", ["Count orders"], "'messages' must contain only objects"),
+        ("chat_template_kwargs", [True], "'chat_template_kwargs' must be an object"),
+        ("stream_options", [True], "'stream_options' must be an object"),
+    ],
+)
+def test_chat_rejects_malformed_objects_before_streaming(base_url, field, value, message):
+    body = {"messages": [{"role": "user", "content": "Count orders"}], "stream": True}
+    body[field] = value
+    status, payload = _post(base_url + "/v1/chat/completions", json.dumps(body).encode())
+    assert status == 400
+    assert payload["error"] == message
+
+
 def test_engine_failure_gets_500(base_url):
     status, payload = _post(base_url + "/v1/sql", json.dumps({"schema": SCHEMA, "question": "How many?"}).encode())
     assert status == 500
